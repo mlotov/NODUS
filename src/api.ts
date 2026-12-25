@@ -65,5 +65,6 @@ export const api = {
   zapretApply: (strategyId: string) =>
     invoke<void>("zapret_apply", { strategyId }),
   getDiagnostics: () => invoke<DiagItem[]>("get_diagnostics"),
+  setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
   getLogs: () => invoke<string[]>("get_logs"),
 };

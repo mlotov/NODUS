@@ -42,6 +42,8 @@ pub struct AppConfig {
     /// Останавливать ли службу zapret при выходе из приложения (по умолчанию false)
     pub stop_zapret_on_exit: bool,
     pub check_updates_on_start: bool,
+    #[serde(default)]
+    pub autostart: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +76,7 @@ impl Default for AppConfig {
             zapret_strategy: None,
             stop_zapret_on_exit: false,
             check_updates_on_start: true,
+            autostart: false,
         }
     }
 }
@@ -511,7 +514,53 @@ fn provision_zapret_assets() -> Result<(), String> {
     copy_dir(&src, &runtime)
 }
 
+#[tauri::command]
+fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::process::Command;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+        let name = "NODUS";
+        if enabled {
+            let val = format!("\"{}\"", exe.display());
+            let status = Command::new("reg")
+                .args(["add", key, "/v", name, "/t", "REG_SZ", "/d", &val, "/f"])
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !status.success() { return Err("reg add failed".into()); }
+        } else {
+            let _ = Command::new("reg").args(["delete", key, "/v", name, "/f"]).status();
+        }
+        state.config.lock().unwrap().autostart = enabled;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (state, enabled);
+        Err("autostart поддерживается только на Windows (пока)".into())
+    }
+}
+
 pub fn run() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateMutexW(
+                lpMutexAttributes: *mut std::ffi::c_void,
+                bInitialOwner: i32,
+                lpName: *const u16,
+            ) -> *mut std::ffi::c_void;
+            fn GetLastError() -> u32;
+        }
+        let name: Vec<u16> = "NODUS_SingleInstance\0".encode_utf16().collect();
+        let h = unsafe { CreateMutexW(std::ptr::null_mut(), 1, name.as_ptr()) };
+        if !h.is_null() && unsafe { GetLastError() } == 183 {
+            eprintln!("NODUS уже запущен");
+            std::process::exit(0);
+        }
+    }
     let config = AppConfig::default();
     let state = AppState::new(config);
     state.push_log("[app] NODUS starter: каркас запущен".into());
@@ -525,6 +574,7 @@ pub fn run() {
             zapret_status,
             zapret_apply,
             get_diagnostics,
+            set_autostart,
             get_logs
         ])
         .setup(|app| {
