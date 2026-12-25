@@ -110,17 +110,10 @@ async function refresh() {
         : d.zapret.service_state;
     document.querySelector("#zapret-detail")!.textContent = d.zapret.detail;
 
-    document.querySelector("#platform")!.textContent =
-      `платформа: ${d.platform}` +
-      (d.platform === "macos"
-        ? " · Game Filter и YouTube WS недоступны (вырезаны в macOS-апстриме), стратегии — macOS-набор"
-        : "");
+    document.querySelector("#platform")!.textContent = `платформа: ${d.platform}`;
     const note = document.querySelector("#zapret-platform-note");
     if (note) {
-      note.textContent =
-        d.platform === "macos"
-          ? "macOS: движок utunws + LaunchDaemon, набор стратегий из strategies.tsv (21 шт.), режимы IPSet none/loaded/any."
-          : "Windows: служба NodusZapret + winws2/WinDivert, стратегии из strategies.json (24 шт.).";
+      note.textContent = "Windows: служба NodusZapret + winws2/WinDivert, стратегии из strategies.json.";
     }
 
     tgDot.className = "dot " + (d.tg.running ? "on" : "");
