@@ -15,11 +15,18 @@ pub fn validate_ipset(text: &str) -> Result<usize, String> {
             continue;
         }
         let ip_part = l.split('/').next().unwrap_or(l);
-        if ip_part.parse::<std::net::Ipv4Addr>().is_err() {
+        let is_v6 = ip_part.contains(':');
+        let ip_ok = if is_v6 {
+            ip_part.parse::<std::net::Ipv6Addr>().is_ok()
+        } else {
+            ip_part.parse::<std::net::Ipv4Addr>().is_ok()
+        };
+        if !ip_ok {
             return Err(format!("некорректная строка ipset: {l}"));
         }
+        let max_mask: u8 = if is_v6 { 128 } else { 32 };
         if let Some(mask) = l.split('/').nth(1) {
-            if mask.parse::<u8>().map(|m| m > 32).unwrap_or(true) {
+            if mask.parse::<u8>().map(|m| m > max_mask).unwrap_or(true) {
                 return Err(format!("некорректная маска: {l}"));
             }
         }
