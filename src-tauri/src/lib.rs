@@ -30,9 +30,11 @@ use tauri::{
 pub struct AppConfig {
     pub schema_version: u32,
     /// Платформа, выбранная при первом запуске: "windows" | "macos".
-    /// Выставляется из compile-time target_os (см. current_os), обратно не меняется молча.
     #[serde(default)]
     pub platform: Option<String>,
+    /// Последняя применённая стратегия zapret.
+    #[serde(default)]
+    pub zapret_strategy: Option<String>,
     /// Настройки TG-ядра (порт, секрет, DC-редиректы, флаги CF и т.д.)
     pub tg: ProxyConfigView,
     pub tg_enabled_on_start: bool,
@@ -69,6 +71,7 @@ impl Default for AppConfig {
             tg: ProxyConfigView::default(),
             tg_enabled_on_start: true,
             zapret_enabled_on_start: true,
+            zapret_strategy: None,
             stop_zapret_on_exit: false,
             check_updates_on_start: true,
         }
@@ -358,7 +361,7 @@ fn zapret_status_impl() -> ZapretStatus {
 /// (install-service --strategy <id>) через ShellExecuteW runas, ACL службы
 /// для старт/стоп без UAC, TCP timestamps — внутри хелпера.
 #[tauri::command]
-fn zapret_apply(_state: State<'_, AppState>, strategy_id: String) -> Result<(), String> {
+fn zapret_apply(state: State<'_, AppState>, strategy_id: String) -> Result<(), String> {
     if strategy_id.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' || c == '(' || c == ')')) {
         return Err(format!("Недопустимый id стратегии: {strategy_id}"));
     }
@@ -387,6 +390,8 @@ fn zapret_apply(_state: State<'_, AppState>, strategy_id: String) -> Result<(), 
         .map_err(|e| e.to_string())?;
     let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if code == "0" {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.zapret_strategy = Some(strategy_id.clone());
         Ok(())
     } else {
         Err(format!("helper завершился с кодом {}{}", code, if out.stderr.is_empty() { String::new() } else { format!(": {}", String::from_utf8_lossy(&out.stderr)) }))
@@ -465,6 +470,47 @@ fn open_main_window(app: &tauri::AppHandle) {
         .build();
 }
 
+#[cfg(windows)]
+fn provision_zapret_assets() -> Result<(), String> {
+    let runtime = std::path::PathBuf::from(
+        std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into()),
+    )
+    .join("NODUS")
+    .join("zapret");
+    if runtime.join("strategies.json").exists() {
+        return Ok(()); // уже есть
+    }
+    std::fs::create_dir_all(&runtime).map_err(|e| e.to_string())?;
+
+    // Источник: рядом с exe (prod) или dev-путь.
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|x| x.to_path_buf())).unwrap_or_default();
+    let mut src = exe_dir.join("resources").join("zapret");
+    if !src.join("strategies.json").exists() {
+        let dev = exe_dir.join("..").join("..").join("resources").join("zapret");
+        if dev.join("strategies.json").exists() { src = dev; }
+    }
+    if !src.join("strategies.json").exists() {
+        return Err("источник ассетов zapret не найден".into());
+    }
+    // рекурсивное копирование
+    fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+        std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let ft = entry.file_type().map_err(|e| e.to_string())?;
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            if ft.is_dir() {
+                copy_dir(&from, &to)?;
+            } else {
+                std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+    copy_dir(&src, &runtime)
+}
+
 pub fn run() {
     let config = AppConfig::default();
     let state = AppState::new(config);
@@ -482,6 +528,11 @@ pub fn run() {
             get_logs
         ])
         .setup(|app| {
+            // --- провижининг ассетов zapret (Windows: %ProgramData%\NODUS\zapret) ---
+            #[cfg(windows)]
+            {
+                let _ = provision_zapret_assets();
+            }
             // --- конфиг: загрузка из app_config_dir/config.json ---
             if let Ok(dir) = app.path().app_config_dir() {
                 let path = dir.join("config.json");
