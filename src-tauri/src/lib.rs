@@ -359,13 +359,38 @@ fn zapret_status_impl() -> ZapretStatus {
 /// для старт/стоп без UAC, TCP timestamps — внутри хелпера.
 #[tauri::command]
 fn zapret_apply(_state: State<'_, AppState>, strategy_id: String) -> Result<(), String> {
-    // Валидация: стратегия обязана существовать в strategies.json (агент подключит загрузку).
     if strategy_id.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' || c == '(' || c == ')')) {
         return Err(format!("Недопустимый id стратегии: {strategy_id}"));
     }
-    Err(format!(
-        "zapret_apply: этап 6 ещё не реализован (платформа {}, стратегия '{strategy_id}')", current_os()
-    ))
+    if current_os() != "windows" {
+        return Err("zapret поддерживается только на Windows".into());
+    }
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|x| x.to_path_buf())).unwrap_or_default();
+    let mut helper = exe_dir.join("nodus-admin-helper.exe");
+    if !helper.exists() {
+        let dev = exe_dir.join("..").join("helper").join("target").join("debug").join("nodus-admin-helper.exe");
+        if dev.exists() { helper = dev; }
+    }
+    if !helper.exists() {
+        return Err(format!("nodus-admin-helper.exe не найден (искали {})", helper.display()));
+    }
+    let verb = "RunAs";
+    let ps = format!(
+        "Start-Process -FilePath '{}' -ArgumentList 'install-service','--strategy','{}' -Verb {} -Wait -PassThru | Select-Object -ExpandProperty ExitCode",
+        helper.display(),
+        strategy_id.replace('\'', "'\'"),
+        verb
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &ps])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if code == "0" {
+        Ok(())
+    } else {
+        Err(format!("helper завершился с кодом {}{}", code, if out.stderr.is_empty() { String::new() } else { format!(": {}", String::from_utf8_lossy(&out.stderr)) }))
+    }
 }
 
 #[tauri::command]
