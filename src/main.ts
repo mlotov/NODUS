@@ -128,8 +128,22 @@ async function refresh() {
     document.querySelector("#tg-stats")!.textContent = d.tg.stats_summary ?? "";
     (document.querySelector<HTMLInputElement>("#tg-enabled")!).checked = d.tg.running;
     setStatus("обновлено");
+    void loadStrategies();
   } catch (e) {
     setStatus(`ошибка: ${String(e)}`);
+  }
+}
+
+async function loadStrategies() {
+  try {
+    const list = await api.getStrategies();
+    const sel = document.querySelector<HTMLSelectElement>("#strategy-select");
+    if (!sel) return;
+    const cur = sel.value;
+    sel.innerHTML = list.map((s) => `<option value="${s}">${s}</option>`).join("");
+    if (list.includes(cur)) sel.value = cur;
+  } catch {
+    /* ignore */
   }
 }
 

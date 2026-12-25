@@ -469,6 +469,30 @@ fn diag_impl() -> Vec<DiagItem> {
 }
 
 #[tauri::command]
+fn get_strategies() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let runtime = std::path::PathBuf::from(
+            std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into()),
+        )
+        .join("NODUS")
+        .join("zapret");
+        let path = runtime.join("strategies.json");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(arr) = v.get("strategies").and_then(|x| x.as_array()) {
+                    return arr
+                        .iter()
+                        .filter_map(|s| s.get("id").and_then(|x| x.as_str()).map(|x| x.to_string()))
+                        .collect();
+                }
+            }
+        }
+    }
+    vec!["general".into()]
+}
+
+#[tauri::command]
 fn get_logs(state: State<'_, AppState>) -> Vec<String> {
     state.logs.lock().unwrap().iter().cloned().collect()
 }
@@ -596,6 +620,7 @@ pub fn run() {
             zapret_status,
             zapret_apply,
             get_diagnostics,
+            get_strategies,
             set_autostart,
             get_logs
         ])
