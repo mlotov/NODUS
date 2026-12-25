@@ -1,0 +1,24 @@
+[package]
+name = "nodus"
+version = "0.1.0"
+edition = "2021"
+description = "NODUS — Zapret + Telegram proxy in one lightweight desktop app"
+license = "MIT"
+
+[lib]
+name = "nodus_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tg-core = { path = "../crates/tg-core" }
+# Кандидаты агента на этапе интеграции (см. BRIEF-NODUS, раздел 3):
+# tauri-plugin-single-instance = "2"   — один экземпляр приложения
+# tauri-plugin-autostart = "2"         — автозапуск (или HKCU Run вручную)
+# tauri-plugin-opener = "2"            — tg:// и папки, с узким scope в capabilities

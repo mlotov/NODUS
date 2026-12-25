@@ -1,0 +1,8 @@
+node_modules/
+dist/
+target/
+crates/tg-core/target/
+src-tauri/target/
+src-tauri/gen/
+*.log
+config.json

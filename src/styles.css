@@ -1,0 +1,104 @@
+:root {
+  color-scheme: dark;
+  --bg: #14171c;
+  --panel: #1c2027;
+  --border: #2c333f;
+  --text: #e6e9ee;
+  --muted: #8b94a3;
+  --accent: #4f8cff;
+  --on: #3ecf6e;
+  --err: #e5534b;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 system-ui, "Segoe UI", sans-serif;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.brand { font-weight: 700; letter-spacing: 0.12em; }
+
+.tabs button {
+  background: none;
+  border: none;
+  color: var(--muted);
+  padding: 6px 10px;
+  cursor: pointer;
+  font: inherit;
+}
+.tabs button.active { color: var(--text); border-bottom: 2px solid var(--accent); }
+
+main { padding: 16px; }
+
+.cards { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+}
+.card h2 { margin: 0 0 8px; font-size: 16px; }
+.hint, .muted { color: var(--muted); }
+.small { font-size: 12px; }
+
+.dot {
+  display: inline-block;
+  width: 10px; height: 10px;
+  border-radius: 50%;
+  background: #5a6370;
+  vertical-align: middle;
+}
+.dot.on { background: var(--on); }
+.dot.err { background: var(--err); }
+
+.row { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+
+button {
+  background: #263042;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 12px;
+  cursor: pointer;
+  font: inherit;
+}
+button:hover { background: #2f3d55; }
+
+select {
+  background: #263042;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font: inherit;
+}
+
+.logs {
+  background: #0d1014;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  height: 320px;
+  overflow: auto;
+  font: 12px/1.5 ui-monospace, Consolas, monospace;
+  white-space: pre-wrap;
+}
+
+.statusbar {
+  padding: 6px 16px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 12px;
+}

@@ -1,0 +1,13 @@
+[package]
+name = "tg-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "NODUS core: local MTProto proxy for Telegram Desktop (Rust port of Flowseal/tg-ws-proxy logic)"
+
+# Стартовое ядро: только криптография/протокол, БЕЗ tokio/Tauri — чтобы `cargo test -p tg-core`
+# гонялся на любой машине (вкл. Linux) и агент мог проверять паритет с Python оригиналом.
+[dependencies]
+aes = "0.8"
+sha2 = "0.10"
+rand = "0.8"

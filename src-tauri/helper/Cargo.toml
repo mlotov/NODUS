@@ -1,0 +1,10 @@
+[package]
+name = "nodus-admin-helper"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "NODUS elevated helper: install/remove NodusZapret service (allowlist only)"
+publish = false
+
+[dependencies]
+serde_json = "1"
