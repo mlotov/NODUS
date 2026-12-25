@@ -1,95 +1,148 @@
+<div align="center">
+
+<img src="https://raw.githubusercontent.com/mlotov/NODUS/main/src-tauri/icons/icon.png" alt="NODUS" width="96" />
+
 # NODUS
 
-Desktop app for Windows: Zapret (YouTube/Discord) + Telegram MTProto proxy in one window.
+**Десктоп-приложение для Windows: Zapret (YouTube / Discord) + Telegram MTProto-прокси в одном окне.**
 
-## Features
+Минимальное потребление RAM, значок в трее, один экземпляр, автозапуск и встроенный апдейтер.
 
-- **Zapret**: installs the `NodusZapret` Windows service (winws2 + WinDivert), applies strategies from `resources/zapret/windows/strategies.json`, Game Filter, YouTube WS modes, IPSet modes, diagnostics.
-- **Telegram proxy**: local MTProto proxy (direct WebSocket to Telegram DCs, WS pool, CF WebSocket, CF H2, TCP fallback, Fake TLS), one-click `tg://` link.
-- Minimum RAM footprint, tray icon, single-instance, autostart, updater.
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](#)
+[![Version](https://img.shields.io/badge/version-0.1.1-orange)](https://github.com/mlotov/NODUS/releases)
+[![CI](https://github.com/mlotov/NODUS/actions/workflows/ci.yml/badge.svg)](https://github.com/mlotov/NODUS/actions/workflows/ci.yml)
+[![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)](https://tauri.app)
+[![Rust](https://img.shields.io/badge/Rust-stable-CE422B?logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
 
-## Build from source (Windows 10/11 x64)
+[Скачать](https://github.com/mlotov/NODUS/releases) · [Сообщить о проблеме](https://github.com/mlotov/NODUS/issues) · [Исходный код](https://github.com/mlotov/NODUS)
 
-### Prerequisites
+</div>
+
+---
+
+## 📖 О проекте
+
+**NODUS** объединяет два инструмента в одном окне:
+
+- **Zapret** — обход блокировок YouTube и Discord: устанавливает службу `NodusZapret` (winws2 + WinDivert), применяет стратегии из `resources/zapret/windows/strategies.json`, Game Filter, режимы YouTube WS и IPSet, диагностика.
+- **Telegram MTProto-прокси** — локальный прокси с прямым WebSocket к DC Telegram, пулом WS, CF WebSocket, CF H2, TCP-fallback и Fake TLS. Одна кнопка — и готовая `tg://`-ссылка.
+
+Всё управляется из интерфейса: дашборд, вкладки Zapret / Telegram / Журналы / Настройки.
+
+## ✨ Возможности
+
+| Zapret | Telegram-прокси |
+|---|---|
+| Служба `NodusZapret` (winws2 + WinDivert) | Прямой WS к DC Telegram |
+| Стратегии из `strategies.json` | Пул WS + балансировщик CF-доменов |
+| Game Filter (TCP/UDP, диапазоны портов) | CF WebSocket / CF H2 (медиа) |
+| Режимы YouTube WS (ws-disorder и др.) | TCP-fallback с backoff |
+| Фильтр IPSet (loaded / none / any) | Fake TLS (`ee`) — ClientHello/ServerHello |
+| Диагностика и автопроверка hosts | Одна кнопка — `tg://`-ссылка |
+| Обновление компонента и откат версии | Генерация секрета, статистика |
+
+Общее: минимальный RAM-футпринт, значок в трее, один экземпляр, автозапуск, апдейтер.
+
+## 📸 Скриншоты
+
+> _Скриншоты интерфейса можно добавить сюда (папка `docs/screenshots` или ссылки на релиз)._
+
+## 🚀 Установка
+
+Готовые сборки публикуются в [Releases](https://github.com/mlotov/NODUS/releases). Скачайте установщик NSIS и запустите — приложение установится per-machine.
+
+Апдейтер проверяет обновления автоматически (если включено в настройках).
+
+## 🛠 Сборка из исходников (Windows 10/11 x64)
+
+### Требования
 
 - Node.js 20+
-- Rust (stable, `x86_64-pc-windows-msvc` toolchain)
-- MSVC Build Tools (link.exe)
-- WebView2 runtime (included in Windows 11)
+- Rust (stable, тулчейн `x86_64-pc-windows-msvc`)
+- MSVC Build Tools (`link.exe`)
+- WebView2 Runtime (встроен в Windows 11)
 
-### Steps
+### Шаги
 
-```bash
+```shell
 git clone https://github.com/mlotov/NODUS.git
 cd NODUS
 npm install
 npm run build:helper          # nodus-admin-helper.exe (release)
-npm run tauri build           # installer -> src-tauri/target/release/bundle/nsis/
+npm run tauri build           # установщик -> src-tauri/target/release/bundle/nsis/
 ```
 
-### Dev mode
+### Режим разработки
 
-```bash
+```shell
 npm run tauri dev
 ```
 
-## Project layout
+## 📁 Структура проекта
 
 ```
-crates/tg-core/          Rust core: MTProto crypto, handshake, WS/CF H2/Fake TLS transports
-  src/consts.rs          protocol constants, DC IPs, ws_domains()
-  src/config.rs          ProxyConfig defaults, DC:IP parsing
-  src/crypto.rs          AES-256-CTR stream + CryptoCtx
-  src/handshake.rs       try_handshake, generate_relay_init, build_crypto_ctx
-  src/msg_splitter.rs    MTProto packet splitting
-  src/raw_ws.rs          raw WebSocket client (masking, fragmentation, ping/pong)
-  src/pool.rs            WS pool to DCs + CF domain balancer
-  src/cf_domains.rs      CF domain decoder (_dd), default pool, GitHub refresh
-  src/cf_h2.rs           MTProto over CF HTTP/2
-  src/fake_tls.rs        Fake TLS (ee): ClientHello/ServerHello, masking, replay cache
-  src/server.rs          TCP listener, fallback chain, client<->WS/TCP/H2 bridge
-  src/stats.rs           atomic counters
-  tests/proxy_path.rs    integration tests (mock WS, Fake TLS roundtrip)
-  examples/              live smoke tests (smoke, smoke_faketls, smoke_cf, smoke_h2)
-src-tauri/               Tauri 2 backend (commands, config, tray, provisioning)
-  src/lib.rs             app state, IPC commands, tray, autostart, diagnostics
-  helper/src/main.rs     elevated helper (allowlist: install/remove/start/stop service, ipset)
-  tauri.conf.json        bundle config (resources: zapret windows assets + helper)
-src/                     frontend (TypeScript, tabs: Dashboard/Zapret/Telegram/Logs/Settings)
-resources/zapret/windows/  zapret assets (bin, lua, lists, strategies.json, LICENSE)
-scripts/extract_strategies.py  regenerates strategies.json from upstream general*.bat
-.github/workflows/ci.yml  CI (rust + frontend + tauri build)
+crates/tg-core/            Rust-ядро: MTProto-крипто, handshake, транспорты WS/CF H2/Fake TLS
+  src/consts.rs            константы протокола, IP DC, ws_domains()
+  src/config.rs            ProxyConfig по умолчанию, парсинг DC:IP
+  src/crypto.rs            AES-256-CTR-поток + CryptoCtx
+  src/handshake.rs         try_handshake, generate_relay_init, build_crypto_ctx
+  src/msg_splitter.rs      разбиение MTProto-пакетов
+  src/raw_ws.rs            raw WebSocket-клиент (маскирование, фрагментация, ping/pong)
+  src/pool.rs              пул WS к DC + балансировщик CF-доменов
+  src/cf_domains.rs        декодер CF-доменов (_dd), пул по умолчанию, обновление с GitHub
+  src/cf_h2.rs             MTProto поверх CF HTTP/2
+  src/fake_tls.rs          Fake TLS (ee): ClientHello/ServerHello, маскирование, кэш replay
+  src/server.rs            TCP-слушатель, цепочка fallback, мост client<->WS/TCP/H2
+  src/stats.rs             атомарные счётчики
+  tests/proxy_path.rs      интеграционные тесты (mock WS, roundtrip Fake TLS)
+  examples/                live smoke-тесты (smoke, smoke_faketls, smoke_cf, smoke_h2)
+src-tauri/                 Бэкенд Tauri 2 (команды, конфиг, трей, провижининг)
+  src/lib.rs               состояние приложения, IPC-команды, трей, автозапуск, диагностика
+  helper/src/main.rs       повышенный helper (allowlist: install/remove/start/stop service, ipset)
+  tauri.conf.json          конфиг сборки (ресурсы: zapret windows assets + helper)
+src/                       Фронтенд (TypeScript, вкладки: Обзор/Zapret/Telegram/Журналы/Настройки)
+resources/zapret/windows/  Ассеты zapret (bin, lua, списки, strategies.json, LICENSE)
+scripts/extract_strategies.py  пересобирает strategies.json из upstream general*.bat
+.github/workflows/ci.yml   CI (rust + frontend + tauri build)
 ```
 
-## Fallback chain (tg-core)
+## 🔗 Цепочка fallback (tg-core)
 
-1. WS pool hit (DC from `dc_redirects`)
-2. Direct TLS+WS to DC (`kws{dc}.web.telegram.org`, `/apiws`)
-3. CF Worker (`/apiws?dst=<IP>&dc=<dc>`, only if user worker domains set)
-4. CF H2 (media, `h2_enabled`) — `POST https://kws{dc}.{base}/api`
-5. CF WebSocket (balancer domains, TLS/no-TLS with cooldown)
-6. TCP fallback to DC IP:443 (backoff 30s ×2 up to 3600s)
+1. Попадание в пул WS (DC из `dc_redirects`)
+2. Прямой TLS+WS к DC (`kws{dc}.web.telegram.org`, `/apiws`)
+3. CF Worker (`/apiws?dst=<IP>&dc=<dc>`, только если заданы домены воркеров)
+4. CF H2 (медиа, `h2_enabled`) — `POST https://kws{dc}.{base}/api`
+5. CF WebSocket (балансировочные домены, TLS/без TLS с cooldown)
+6. TCP-fallback к IP DC:443 (backoff 30s ×2 до 3600s)
 
-Fake TLS (`ee`) wraps the client side: ClientHello HMAC check → ServerHello → TLS application-data records.
+Fake TLS (`ee`) оборачивает клиентскую сторону: проверка ClientHello по HMAC → ServerHello → TLS application-data-записи.
 
-## Verification
+## ✅ Проверка
 
-```bash
-cargo test --manifest-path crates/tg-core/Cargo.toml          # 46 tests
+```shell
+cargo test --manifest-path crates/tg-core/Cargo.toml          # 46 тестов
 cargo run --example smoke --manifest-path crates/tg-core/Cargo.toml
 cargo run --example smoke_faketls --manifest-path crates/tg-core/Cargo.toml
 cargo run --example smoke_cf --manifest-path crates/tg-core/Cargo.toml
 cargo run --example smoke_h2 --manifest-path crates/tg-core/Cargo.toml
 ```
 
-Live smoke tests send a real MTProto `req_pq_multi` and expect `resPQ` (0x05162463).
+Live smoke-тесты отправляют реальный MTProto `req_pq_multi` и ждут `resPQ` (0x05162463).
 
-## Known limits
+## ⚠️ Известные ограничения
 
-- Updater signing keys are not configured (updates are unsigned until keys are set).
-- Zapret service install requires UAC (elevated helper); tested logic, not the UAC prompt itself.
-- Windows-only build (macOS backend removed per brief).
+- Ключи подписи апдейтера не настроены (обновления неподписанные, пока ключи не заданы).
+- Установка службы Zapret требует UAC (повышенный helper); проверена логика, но не сам запрос UAC.
+- Сборка только под Windows (бэкенд macOS удалён по ТЗ).
 
-## License
+## 📄 Лицензия
 
-MIT
+[MIT](LICENSE) © mlotov / NODUS contributors.
+
+---
+
+<div align="center">
+<sub>Сделано с ❤️ на Tauri 2 + Rust + TypeScript</sub>
+</div>
