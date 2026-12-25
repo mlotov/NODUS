@@ -30,6 +30,11 @@ def parse_bat(path: Path) -> str | None:
             if low.startswith("start ") and "winws2.exe" in line.lower():
                 idx = line.lower().index("winws2.exe") + len("winws2.exe")
                 line = line[idx:]
+                # В апстриме `start ... "%BIN%winws2.exe" ...` — сразу после имени
+                # идёт закрывающая кавычка. Её надо снять, иначе в шаблон попадает
+                # лишняя `"` и binPath службы ломается (winws2 падает с 1067).
+                if line.startswith('"'):
+                    line = line[1:]
                 capture = 1
             else:
                 continue

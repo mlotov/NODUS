@@ -1,4 +1,4 @@
-﻿//! NODUS — Tauri 2 shell.
+//! NODUS — Tauri 2 shell.
 //!
 //! Состояние: конфиг приложения + хэндл TG-прокси + ring-buffer логов.
 //! Команды: дашборд, TG (старт/стоп/конфиг/ссылка/статистика), Zapret
@@ -9,6 +9,21 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Скрыть консольное окно при запуске дочерних процессов (sc, netsh, reg,
+/// powershell, tasklist): без этого на каждом вызове всплывает чёрное окно cmd.
+#[cfg(windows)]
+fn hidden(mut cmd: Command) -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(not(windows))]
+fn hidden(cmd: Command) -> Command {
+    cmd
+}
 
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -376,11 +391,11 @@ fn run_helper(args: &[String]) -> Result<(), String> {
         .map(|a| format!("'{}'", a.replace('\'', "''")))
         .collect();
     let ps = format!(
-        "$p = Start-Process -FilePath '{}' -ArgumentList {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+        "$p = Start-Process -FilePath '{}' -ArgumentList {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
         helper.display().to_string().replace('\'', "''"),
         quoted.join(",")
     );
-    let out = Command::new("powershell")
+    let out = hidden(Command::new("powershell"))
         .args(["-NoProfile", "-Command", &ps])
         .output()
         .map_err(|e| e.to_string())?;
@@ -398,7 +413,7 @@ fn run_helper(args: &[String]) -> Result<(), String> {
 fn zapret_status_impl() -> ZapretStatus {
     #[cfg(windows)]
     {
-        let out = Command::new("sc").args(["query", SERVICE_NAME]).output();
+        let out = hidden(Command::new("sc")).args(["query", SERVICE_NAME]).output();
         match out {
             Ok(o) => {
                 let text = String::from_utf8_lossy(&o.stdout).to_string();
@@ -911,7 +926,7 @@ fn get_diagnostics() -> Vec<DiagItem> {
 fn diag_impl() -> Vec<DiagItem> {
     let mut out = Vec::new();
 
-    let bfe = Command::new("sc").args(["query", "BFE"]).output();
+    let bfe = hidden(Command::new("sc")).args(["query", "BFE"]).output();
     let bfe_ok = bfe
         .as_ref()
         .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("RUNNING"))
@@ -922,7 +937,7 @@ fn diag_impl() -> Vec<DiagItem> {
         detail: if bfe_ok { "запущен".into() } else { "не запущен или недоступен".into() },
     });
 
-    let ts = Command::new("netsh").args(["interface", "tcp", "show", "global"]).output();
+    let ts = hidden(Command::new("netsh")).args(["interface", "tcp", "show", "global"]).output();
     let ts_text = ts
         .as_ref()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase())
@@ -934,7 +949,7 @@ fn diag_impl() -> Vec<DiagItem> {
         detail: if ts_ok { "включены".into() } else { "выключены (нужны для zapret)".into() },
     });
 
-    let tasklist = Command::new("tasklist")
+    let tasklist = hidden(Command::new("tasklist"))
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase())
         .unwrap_or_default();
@@ -954,7 +969,7 @@ fn diag_impl() -> Vec<DiagItem> {
 
     // Конфликтующие службы (апстримный zapret, GoodbyeDPI, winws).
     for svc in ["zapret", "GoodbyeDPI", "winws1", "winws2"] {
-        let exists = Command::new("sc")
+        let exists = hidden(Command::new("sc"))
             .args(["query", svc])
             .output()
             .map(|o| o.status.success())
@@ -1029,7 +1044,7 @@ fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<(), String
         let name = "NODUS";
         if enabled {
             let val = format!("\"{}\"", exe.display());
-            let status = Command::new("reg")
+            let status = hidden(Command::new("reg"))
                 .args(["add", key, "/v", name, "/t", "REG_SZ", "/d", &val, "/f"])
                 .status()
                 .map_err(|e| e.to_string())?;
@@ -1037,7 +1052,7 @@ fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<(), String
                 return Err("reg add failed".into());
             }
         } else {
-            let _ = Command::new("reg")
+            let _ = hidden(Command::new("reg"))
                 .args(["delete", key, "/v", name, "/f"])
                 .status();
         }
@@ -1159,7 +1174,7 @@ fn tray_copy_link(app: &AppHandle) {
     };
     #[cfg(windows)]
     {
-        let _ = Command::new("powershell")
+        let _ = hidden(Command::new("powershell"))
             .args(["-NoProfile", "-Command", "Set-Clipboard -Value $env:NODUS_LINK"])
             .env("NODUS_LINK", link)
             .status();
@@ -1351,7 +1366,7 @@ pub fn run() {
                 if stop {
                     #[cfg(windows)]
                     {
-                        let _ = Command::new("sc").args(["stop", SERVICE_NAME]).status();
+                        let _ = hidden(Command::new("sc")).args(["stop", SERVICE_NAME]).status();
                     }
                 }
                 let taken = { state.tg_handle.lock().unwrap().take() };

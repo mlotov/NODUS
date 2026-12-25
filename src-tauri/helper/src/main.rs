@@ -15,8 +15,21 @@ const STRATEGY_REG_VALUE: &str = "nodus-strategy";
 /// (IU) и службы (SU) — query/start/stop без UAC.
 const SERVICE_SDDL: &str = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWRPWPLOCRRC;;;SU)";
 
+/// Скрыть консольное окно дочернего процесса.
+#[cfg(windows)]
+fn hidden(cmd: &mut Command) -> &mut Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW)
+}
+
+#[cfg(not(windows))]
+fn hidden(cmd: &mut Command) -> &mut Command {
+    cmd
+}
+
 fn run(cmd: &mut Command) -> ExitStatus {
-    match cmd.status() {
+    match hidden(cmd).status() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("failed to run {:?}: {e}", cmd.get_program());
@@ -26,7 +39,7 @@ fn run(cmd: &mut Command) -> ExitStatus {
 }
 
 fn run_quiet(cmd: &mut Command) -> bool {
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+    hidden(cmd).status().map(|s| s.success()).unwrap_or(false)
 }
 
 fn is_valid_strategy_id(id: &str) -> bool {
@@ -84,6 +97,34 @@ fn runtime_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Версионный каталог из `current.json` (доверенный путь внутри runtime_dir).
+/// Если указателя нет — сам runtime_dir (плоская установка, как раньше).
+fn current_version_dir(runtime: &Path) -> PathBuf {
+    let pointer = runtime.join("current.json");
+    let text = match fs::read_to_string(&pointer) {
+        Ok(t) => t,
+        Err(_) => return runtime.to_path_buf(),
+    };
+    let v: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return runtime.to_path_buf(),
+    };
+    let dir = match v.get("dir").and_then(|x| x.as_str()) {
+        Some(d) => d,
+        None => return runtime.to_path_buf(),
+    };
+    // guard: только относительный путь внутри runtime_dir, без `..`
+    if dir.contains("..") || dir.starts_with('/') || dir.starts_with('\\') || dir.contains(':') {
+        return runtime.to_path_buf();
+    }
+    let candidate = runtime.join(dir);
+    if candidate.join("bin").join("winws2.exe").exists() {
+        candidate
+    } else {
+        runtime.to_path_buf()
+    }
+}
+
 fn find_strategy(runtime: &Path, id: &str) -> Option<String> {
     let path = runtime.join("strategies.json");
     let text = fs::read_to_string(&path).ok()?;
@@ -102,7 +143,6 @@ fn find_strategy(runtime: &Path, id: &str) -> Option<String> {
 
 /// Подстановка плейсхолдеров ровно как `:service_install` в апстриме.
 fn substitute(template: &str, game_tcp: &str, game_udp: &str, ytw_mode: &str) -> String {
-    // Строки из :youtube_ws_status апстрима (дословно).
     let (yt_opts, yt_profile) = match ytw_mode {
         "disabled" => (String::new(), String::new()),
         "ws-fake" => (
@@ -113,7 +153,6 @@ fn substitute(template: &str, game_tcp: &str, game_udp: &str, ytw_mode: &str) ->
             "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"..\\lua\\wssize-retry.lua\"".to_string(),
             "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --lua-desync=wssize_first_retry --lua-desync=wssize_fixer:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero --new".to_string(),
         ),
-        // ws-disorder (по умолчанию)
         _ => (
             "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"..\\lua\\wssize-retry.lua\"".to_string(),
             "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --lua-desync=wssize_first_retry --lua-desync=wssize_fixer:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero --new".to_string(),
@@ -173,9 +212,97 @@ fn ensure_user_lists(runtime: &Path) {
 }
 
 fn enable_tcp_timestamps() {
-    let _ = Command::new("netsh")
-        .args(["interface", "tcp", "set", "global", "timestamps=enabled"])
-        .status();
+    let _ = run_quiet(Command::new("netsh").args([
+        "interface",
+        "tcp",
+        "set",
+        "global",
+        "timestamps=enabled",
+    ]));
+}
+
+/// Пересоздать службу на указанном каталоге версии.
+fn install_service(
+    runtime: &Path,
+    strategy: &str,
+    game_tcp: &str,
+    game_udp: &str,
+    ytw_mode: &str,
+    ipset_mode: &str,
+) -> i32 {
+    let bin = runtime.join("bin").join("winws2.exe");
+    if !bin.exists() {
+        eprintln!("winws2.exe not found at {}", bin.display());
+        return 3;
+    }
+    let template = match find_strategy(runtime, strategy) {
+        Some(t) => t,
+        None => {
+            eprintln!("strategy not found in strategies.json: {strategy}");
+            return 4;
+        }
+    };
+
+    ensure_user_lists(runtime);
+    if let Err(e) = apply_ipset_mode(runtime, ipset_mode) {
+        eprintln!("ipset: {e}");
+        return 5;
+    }
+
+    let args_str = substitute(&template, game_tcp, game_udp, ytw_mode);
+
+    // Останавливаем и удаляем прежнюю службу.
+    let _ = run_quiet(Command::new("sc").args(["stop", SERVICE_NAME]));
+    let _ = run_quiet(Command::new("sc").args(["delete", SERVICE_NAME]));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    // binPath: "C:\...\bin\winws2.exe" --chdir <args>
+    // ВАЖНО: winws2 принимает `--chdir[=path]` — путь только через `=`, а без
+    // значения берёт EXEDIR (как в апстриме: `set "args=--chdir"`). Отдельный
+    // аргумент-путь winws2 трактует как файл и падает с «bad file».
+    // Кавычки внутри аргументов НЕ экранируем: winws2 разбирает командную
+    // строку сам и `\"` понимает как часть пути (проверено: с `\"` — «bad file»,
+    // с обычными `"` — работает). sc получает строку одним аргументом, так что
+    // кавычки доходят до SCM буквально.
+    let bin_path = format!("\"{}\" --chdir {}", bin.display(), args_str);
+
+    let status = run(Command::new("sc").args([
+        "create",
+        SERVICE_NAME,
+        "binPath=",
+        &bin_path,
+        "DisplayName=",
+        SERVICE_DISPLAY,
+        "start=",
+        "auto",
+    ]));
+    if !status.success() {
+        eprintln!("sc create failed");
+        return 1;
+    }
+
+    let _ = run_quiet(Command::new("sc").args(["description", SERVICE_NAME, SERVICE_DESC]));
+    let _ = run_quiet(Command::new("sc").args(["sdset", SERVICE_NAME, SERVICE_SDDL]));
+    let _ = run_quiet(Command::new("reg").args([
+        "add",
+        &format!("HKLM\\System\\CurrentControlSet\\Services\\{SERVICE_NAME}"),
+        "/v",
+        STRATEGY_REG_VALUE,
+        "/t",
+        "REG_SZ",
+        "/d",
+        strategy,
+        "/f",
+    ]));
+
+    enable_tcp_timestamps();
+
+    let status = run(Command::new("sc").args(["start", SERVICE_NAME]));
+    if status.success() {
+        0
+    } else {
+        1
+    }
 }
 
 fn main() {
@@ -186,10 +313,9 @@ fn main() {
     };
 
     let arg_value = |name: &str| -> Option<String> {
-        args.windows(2)
-            .find(|w| w[0] == name)
-            .map(|w| w[1].clone())
+        args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
     };
+    let has_flag = |name: &str| -> bool { args.iter().any(|a| a == name) };
 
     match cmd {
         "enable-tcp-timestamps" => {
@@ -228,7 +354,6 @@ fn main() {
         "remove-service" => {
             let _ = run_quiet(Command::new("sc").args(["stop", SERVICE_NAME]));
             let status = run(Command::new("sc").args(["delete", SERVICE_NAME]));
-            // Если осталась служба драйвера WinDivert без процесса — тоже чистим.
             let _ = run_quiet(Command::new("sc").args(["stop", "WinDivert"]));
             let _ = run_quiet(Command::new("sc").args(["delete", "WinDivert"]));
             std::process::exit(if status.success() { 0 } else { 1 });
@@ -264,82 +389,22 @@ fn main() {
             }
 
             let runtime = runtime_dir();
-            let bin = runtime.join("bin").join("winws2.exe");
-            if !bin.exists() {
-                eprintln!("winws2.exe not found at {}", bin.display());
-                std::process::exit(3);
-            }
-            let template = match find_strategy(&runtime, &strategy) {
-                Some(t) => t,
-                None => {
-                    eprintln!("strategy not found in strategies.json: {strategy}");
-                    std::process::exit(4);
-                }
+            // --from-current: версионный каталог берётся из current.json
+            // (доверенный путь), а не из аргументов UI.
+            let target = if has_flag("--from-current") {
+                current_version_dir(&runtime)
+            } else {
+                runtime.clone()
             };
-
-            ensure_user_lists(&runtime);
-            if let Err(e) = apply_ipset_mode(&runtime, &ipset_mode) {
-                eprintln!("ipset: {e}");
-                std::process::exit(5);
-            }
-
-            let args_str = substitute(&template, &game_tcp, &game_udp, &ytw_mode);
-
-            // Останавливаем и удаляем прежнюю службу.
-            let _ = run_quiet(Command::new("sc").args(["stop", SERVICE_NAME]));
-            let _ = run_quiet(Command::new("sc").args(["delete", SERVICE_NAME]));
-            std::thread::sleep(std::time::Duration::from_millis(500));
-
-            // binPath: "C:\...\bin\winws2.exe" --chdir "C:\...\bin" <args с экранированными кавычками>
-            let escaped_args = args_str.replace('"', "\\\"");
-            let bin_path = format!(
-                "\"{}\" --chdir \"{}\" {}",
-                bin.display(),
-                runtime.join("bin").display(),
-                escaped_args
-            );
-
-            let status = run(Command::new("sc").args([
-                "create",
-                SERVICE_NAME,
-                "binPath=",
-                &bin_path,
-                "DisplayName=",
-                SERVICE_DISPLAY,
-                "start=",
-                "auto",
-            ]));
-            if !status.success() {
-                eprintln!("sc create failed");
-                std::process::exit(1);
-            }
-
-            let _ = run_quiet(Command::new("sc").args([
-                "description",
-                SERVICE_NAME,
-                SERVICE_DESC,
-            ]));
-
-            // ACL: старт/стоп без UAC для интерактивных пользователей.
-            let _ = run_quiet(Command::new("sc").args(["sdset", SERVICE_NAME, SERVICE_SDDL]));
-
-            // Имя стратегии в реестр (как апстрим, свой ключ).
-            let _ = run_quiet(Command::new("reg").args([
-                "add",
-                &format!("HKLM\\System\\CurrentControlSet\\Services\\{SERVICE_NAME}"),
-                "/v",
-                STRATEGY_REG_VALUE,
-                "/t",
-                "REG_SZ",
-                "/d",
+            let code = install_service(
+                &target,
                 &strategy,
-                "/f",
-            ]));
-
-            enable_tcp_timestamps();
-
-            let status = run(Command::new("sc").args(["start", SERVICE_NAME]));
-            std::process::exit(if status.success() { 0 } else { 1 });
+                &game_tcp,
+                &game_udp,
+                &ytw_mode,
+                &ipset_mode,
+            );
+            std::process::exit(code);
         }
         _ => {
             eprintln!("unknown subcommand: {cmd}");
