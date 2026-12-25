@@ -14,6 +14,7 @@
 
 pub mod cf_domains;
 pub mod cf_h2;
+pub mod fake_tls;
 pub mod config;
 pub mod consts;
 pub mod crypto;
