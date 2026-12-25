@@ -1,50 +1,53 @@
-//! NODUS — Tauri 2 shell (стартер).
+﻿//! NODUS — Tauri 2 shell.
 //!
-//! Что здесь уже задано и агент продолжает, а не переизобретает:
-//! - `AppState`: конфиг приложения + хэндл TG + ring-buffer логов (ограниченный размер!);
-//! - команды IPC: `get_dashboard`, `tg_set_enabled`, `tg_get_link`,
-//!   `zapret_status`, `zapret_apply` (заглушка этапа 6), `get_logs`;
-//! - трей с быстрыми тумблерами;
-//! - закрытие окна не завершает приложение (агент: заменить hide на destroy/recreate
-//!   окна ради выгрузки WebView — см. BRIEF-NODUS раздел 7, шаг проверки на этапе 1).
-//!
-//! Чего здесь НЕТ и это работа агента по этапам брифа:
-//! реализация `tg_core::serve`, служба zapret через elevated-хелпер, диагностика,
-//! обновление ассетов, autostart, updater.
+//! Состояние: конфиг приложения + хэндл TG-прокси + ring-buffer логов.
+//! Команды: дашборд, TG (старт/стоп/конфиг/ссылка/статистика), Zapret
+//! (статус/применить/удалить/настройки/диагностика/стратегии), автозапуск, логи.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, State, WindowEvent,
+    AppHandle, Manager, State, WindowEvent,
 };
+
+const SERVICE_NAME: &str = "NodusZapret";
+
+static QUITTING: AtomicBool = AtomicBool::new(false);
 
 // ---------------------------------------------------------------- config
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub schema_version: u32,
-    /// Платформа (Windows-only сборка): "windows".
     #[serde(default)]
     pub platform: Option<String>,
-    /// Последняя применённая стратегия zapret.
     #[serde(default)]
     pub zapret_strategy: Option<String>,
     #[serde(default = "default_game_filter")]
     pub game_filter_mode: String,
+    #[serde(default = "default_game_range")]
+    pub game_filter_tcp_range: String,
+    #[serde(default = "default_game_range")]
+    pub game_filter_udp_range: String,
     #[serde(default = "default_youtube_ws")]
     pub youtube_ws_mode: String,
-    /// Настройки TG-ядра (порт, секрет, DC-редиректы, флаги CF и т.д.)
+    #[serde(default = "default_ipset_mode")]
+    pub ipset_filter_mode: String,
     pub tg: ProxyConfigView,
+    #[serde(default = "default_true")]
     pub tg_enabled_on_start: bool,
+    #[serde(default = "default_true")]
     pub zapret_enabled_on_start: bool,
-    /// Останавливать ли службу zapret при выходе из приложения (по умолчанию false)
+    #[serde(default)]
     pub stop_zapret_on_exit: bool,
+    #[serde(default = "default_true")]
     pub check_updates_on_start: bool,
     #[serde(default)]
     pub autostart: bool,
@@ -56,6 +59,25 @@ pub struct ProxyConfigView {
     pub port: u16,
     pub secret: String,
     pub pool_size: usize,
+    #[serde(default = "default_true")]
+    pub fallback_cfproxy: bool,
+    #[serde(default = "default_true")]
+    pub cfproxy_h2_media: bool,
+    #[serde(default)]
+    pub disable_secure: bool,
+    #[serde(default)]
+    pub fake_tls_domain: String,
+    #[serde(default)]
+    pub force_test_dc: bool,
+    #[serde(default)]
+    pub proxy_protocol: bool,
+    #[serde(default)]
+    pub cfproxy_user_domains: Vec<String>,
+    #[serde(default)]
+    pub cfproxy_worker_domains: Vec<String>,
+    /// DC:IP строки (пусто = дефолтные редиректы 2/4).
+    #[serde(default)]
+    pub dc_redirects: Vec<String>,
 }
 
 impl Default for ProxyConfigView {
@@ -65,15 +87,33 @@ impl Default for ProxyConfigView {
             port: 1443,
             secret: tg_core::config::generate_secret_hex(),
             pool_size: 4,
+            fallback_cfproxy: true,
+            cfproxy_h2_media: true,
+            disable_secure: false,
+            fake_tls_domain: String::new(),
+            force_test_dc: false,
+            proxy_protocol: false,
+            cfproxy_user_domains: Vec::new(),
+            cfproxy_worker_domains: Vec::new(),
+            dc_redirects: Vec::new(),
         }
     }
 }
 
+fn default_true() -> bool {
+    true
+}
 fn default_game_filter() -> String {
     "disabled".into()
 }
+fn default_game_range() -> String {
+    "1024-65535".into()
+}
 fn default_youtube_ws() -> String {
     "ws-disorder".into()
+}
+fn default_ipset_mode() -> String {
+    "loaded".into()
 }
 
 impl Default for AppConfig {
@@ -86,7 +126,10 @@ impl Default for AppConfig {
             zapret_enabled_on_start: true,
             zapret_strategy: None,
             game_filter_mode: default_game_filter(),
+            game_filter_tcp_range: default_game_range(),
+            game_filter_udp_range: default_game_range(),
             youtube_ws_mode: default_youtube_ws(),
+            ipset_filter_mode: default_ipset_mode(),
             stop_zapret_on_exit: false,
             check_updates_on_start: true,
             autostart: false,
@@ -95,9 +138,6 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Минимальный атомарный сейвер: tmp + rename.
-    /// TODO(agent): при старте приложения читать из app_config_dir/config.json,
-    /// при отсутствии — создавать дефолт и копировать zapret-ассеты в ProgramData.
     pub fn save_to(&self, path: &PathBuf) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -110,10 +150,7 @@ impl AppConfig {
 
     pub fn load_from(path: &PathBuf) -> Self {
         match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| {
-                // Битый конфиг: дефолт + агент должен залогировать предупреждение.
-                Self::default()
-            }),
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| Self::default()),
             Err(_) => Self::default(),
         }
     }
@@ -123,43 +160,75 @@ impl AppConfig {
 
 pub struct AppState {
     pub config: Mutex<AppConfig>,
-    /// Handle запущенного TG-прокси (None — выключен). Тип появится, когда
-    /// tg_core::serve будет реализован; сейчас храним только флаг+линк.
+    pub config_path: Mutex<Option<PathBuf>>,
     pub tg_running: Mutex<bool>,
     pub tg_handle: Mutex<Option<tg_core::server::ProxyHandle>>,
-    /// Ring-buffer логов UI: строго ограничен, никаких безразмерных Vec.
-    pub logs: Mutex<VecDeque<String>>,
+    pub logs: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl AppState {
     pub fn new(config: AppConfig) -> Self {
         Self {
             config: Mutex::new(config),
+            config_path: Mutex::new(None),
             tg_running: Mutex::new(false),
             tg_handle: Mutex::new(None),
-            logs: Mutex::new(VecDeque::with_capacity(1000)),
+            logs: Arc::new(Mutex::new(VecDeque::with_capacity(1000))),
         }
     }
 
     pub fn push_log(&self, line: String) {
-        let mut q = self.logs.lock().unwrap();
-        if q.len() >= 1000 {
-            q.pop_front();
+        push_log_arc(&self.logs, line);
+    }
+
+    pub fn save(&self) {
+        let path = self.config_path.lock().unwrap().clone();
+        if let Some(p) = path {
+            let cfg = self.config.lock().unwrap().clone();
+            let _ = cfg.save_to(&p);
         }
-        q.push_back(line);
     }
 }
 
-// ---------------------------------------------------------------- платформа (Windows / macOS)
+fn push_log_arc(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
+    append_log_file(&line);
+    let mut q = logs.lock().unwrap();
+    if q.len() >= 1000 {
+        q.pop_front();
+    }
+    q.push_back(line);
+}
 
-/// Возможности текущей ОС: UI показывает только доступные настройки,
-/// а установщик/провижининг не ставит чужие ассеты (см. BRIEF v3, раздел 3.1).
+static LOG_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn append_log_file(line: &str) {
+    if let Ok(guard) = LOG_FILE.lock() {
+        if let Some(path) = guard.as_ref() {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                use std::io::Write;
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+}
+
+struct UiLogSink {
+    logs: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl tg_core::server::LogSink for UiLogSink {
+    fn log(&self, level: tg_core::server::LogLevel, message: String) {
+        let line = format!("[{}] {}", level.as_str(), message);
+        push_log_arc(&self.logs, line);
+    }
+}
+
+// ---------------------------------------------------------------- platform
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PlatformFeatures {
     pub os: String,
-    /// Windows-only: Game Filter (winws2 --wf-*-out диапазоны). На macOS вырезан в апстриме.
     pub game_filter: bool,
-    /// Windows-only: режим YouTube WS (Lua wssize). На macOS отсутствует.
     pub youtube_ws: bool,
     pub windows_service: bool,
     pub launch_daemon: bool,
@@ -176,12 +245,24 @@ pub fn current_os() -> &'static str {
 pub fn platform_features() -> PlatformFeatures {
     let os = current_os().to_string();
     match os.as_str() {
-        "windows" => PlatformFeatures { os, game_filter: true, youtube_ws: true, windows_service: true, launch_daemon: false },
-        _ => PlatformFeatures { os, game_filter: false, youtube_ws: false, windows_service: false, launch_daemon: false },
+        "windows" => PlatformFeatures {
+            os,
+            game_filter: true,
+            youtube_ws: true,
+            windows_service: true,
+            launch_daemon: false,
+        },
+        _ => PlatformFeatures {
+            os,
+            game_filter: false,
+            youtube_ws: false,
+            windows_service: false,
+            launch_daemon: false,
+        },
     }
 }
 
-// ---------------------------------------------------------------- DTO для фронта
+// ---------------------------------------------------------------- DTO
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TgStatus {
@@ -189,13 +270,11 @@ pub struct TgStatus {
     pub host: String,
     pub port: u16,
     pub link: String,
-    /// Сюда агент подключит StatsSnapshot после реализации tg_core::serve.
     pub stats_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ZapretStatus {
-    /// "running" | "stopped" | "not_installed" | "error"
     pub service_state: String,
     pub strategy_id: Option<String>,
     pub detail: String,
@@ -208,32 +287,361 @@ pub struct Dashboard {
     pub tg: TgStatus,
     pub zapret: ZapretStatus,
     pub config: AppConfig,
+    pub app_version: String,
+    pub zapret_assets_version: Option<String>,
 }
 
-// ---------------------------------------------------------------- команды
+#[derive(Debug, Clone, Serialize)]
+pub struct StrategyInfo {
+    pub id: String,
+    pub file: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiagItem {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn runtime_zapret_dir() -> PathBuf {
+    PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into()))
+        .join("NODUS")
+        .join("zapret")
+}
 
 fn tg_link_for(cfg: &ProxyConfigView) -> String {
-    format!(
-        "tg://proxy?server={}&port={}&secret=dd{}",
-        cfg.host, cfg.port, cfg.secret
+    if cfg.fake_tls_domain.is_empty() {
+        format!(
+            "tg://proxy?server={}&port={}&secret=dd{}",
+            cfg.host, cfg.port, cfg.secret
+        )
+    } else {
+        let domain_hex: String = cfg.fake_tls_domain.bytes().map(|b| format!("{b:02x}")).collect();
+        format!(
+            "tg://proxy?server={}&port={}&secret=ee{}{}",
+            cfg.host, cfg.port, cfg.secret, domain_hex
+        )
+    }
+}
+
+fn build_proxy_config(view: &ProxyConfigView) -> Result<tg_core::ProxyConfig, String> {
+    let mut pc = tg_core::ProxyConfig::default();
+    pc.host = view.host.clone();
+    pc.port = view.port;
+    pc.secret = view.secret.clone();
+    pc.pool_size = view.pool_size;
+    pc.fallback_cfproxy = view.fallback_cfproxy;
+    pc.cfproxy_h2_media = view.cfproxy_h2_media;
+    pc.disable_secure = view.disable_secure;
+    pc.fake_tls_domain = view.fake_tls_domain.clone();
+    pc.force_test_dc = view.force_test_dc;
+    pc.proxy_protocol = view.proxy_protocol;
+    pc.cfproxy_user_domains = view.cfproxy_user_domains.clone();
+    pc.cfproxy_worker_domains = view.cfproxy_worker_domains.clone();
+    if !view.dc_redirects.is_empty() {
+        pc.dc_redirects = tg_core::parse_dc_ip_list(&view.dc_redirects)?;
+    }
+    Ok(pc)
+}
+
+fn helper_path() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let candidates = [
+        exe_dir.join("nodus-admin-helper.exe"),
+        exe_dir.join("helper").join("nodus-admin-helper.exe"),
+        exe_dir
+            .join("..")
+            .join("helper")
+            .join("target")
+            .join("debug")
+            .join("nodus-admin-helper.exe"),
+        exe_dir
+            .join("..")
+            .join("helper")
+            .join("target")
+            .join("release")
+            .join("nodus-admin-helper.exe"),
+    ];
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// Запуск elevated-хелпера через PowerShell RunAs (один UAC на действие).
+fn run_helper(args: &[String]) -> Result<(), String> {
+    let helper = helper_path().ok_or_else(|| "nodus-admin-helper.exe не найден".to_string())?;
+    let quoted: Vec<String> = args
+        .iter()
+        .map(|a| format!("'{}'", a.replace('\'', "''")))
+        .collect();
+    let ps = format!(
+        "$p = Start-Process -FilePath '{}' -ArgumentList {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+        helper.display().to_string().replace('\'', "''"),
+        quoted.join(",")
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &ps])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let code = out.status.code().unwrap_or(-1);
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "helper exit code {code}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+fn zapret_status_impl() -> ZapretStatus {
+    #[cfg(windows)]
+    {
+        let out = Command::new("sc").args(["query", SERVICE_NAME]).output();
+        match out {
+            Ok(o) => {
+                let text = String::from_utf8_lossy(&o.stdout).to_string();
+                if o.status.success() && text.contains("RUNNING") {
+                    ZapretStatus {
+                        service_state: "running".into(),
+                        strategy_id: None,
+                        detail: "служба NodusZapret запущена".into(),
+                    }
+                } else if o.status.success() {
+                    ZapretStatus {
+                        service_state: "stopped".into(),
+                        strategy_id: None,
+                        detail: "служба установлена, остановлена".into(),
+                    }
+                } else {
+                    ZapretStatus {
+                        service_state: "not_installed".into(),
+                        strategy_id: None,
+                        detail: "служба NodusZapret не установлена".into(),
+                    }
+                }
+            }
+            Err(e) => ZapretStatus {
+                service_state: "error".into(),
+                strategy_id: None,
+                detail: e.to_string(),
+            },
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        ZapretStatus {
+            service_state: "error".into(),
+            strategy_id: None,
+            detail: format!("zapret поддерживается только на Windows ({})", current_os()),
+        }
+    }
+}
+
+fn read_strategies_from(dir: &PathBuf) -> Option<Vec<StrategyInfo>> {
+    let text = std::fs::read_to_string(dir.join("strategies.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let arr = v.get("strategies")?.as_array()?;
+    Some(
+        arr.iter()
+            .filter_map(|s| {
+                Some(StrategyInfo {
+                    id: s.get("id")?.as_str()?.to_string(),
+                    file: s.get("file")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                })
+            })
+            .collect(),
     )
 }
+
+fn strategies_list() -> Vec<StrategyInfo> {
+    if let Some(list) = read_strategies_from(&runtime_zapret_dir()) {
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    if let Ok(res) = resource_dir() {
+        if let Some(list) = read_strategies_from(&res.join("resources").join("zapret").join("windows")) {
+            return list;
+        }
+    }
+    vec![StrategyInfo {
+        id: "general".into(),
+        file: "general.bat".into(),
+    }]
+}
+
+fn resource_dir() -> Result<PathBuf, String> {
+    let exe_dir = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .parent()
+        .map(|p| p.to_path_buf())
+        .ok_or_else(|| "no exe dir".to_string())?;
+    Ok(exe_dir)
+}
+
+fn zapret_assets_version() -> Option<String> {
+    let p = runtime_zapret_dir().join("source-info.json");
+    let text = std::fs::read_to_string(p).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get("version").and_then(|x| x.as_str()).map(|s| s.to_string())
+}
+
+/// Копирование ассетов zapret в %ProgramData%\NODUS\zapret (при первом запуске
+/// или при смене версии ассетов). Источник: ресурсы приложения.
+fn provision_zapret_assets() -> Result<(), String> {
+    let runtime = runtime_zapret_dir();
+    let bundled_version = {
+        let res = resource_dir()?;
+        let candidates = [
+            res.join("resources").join("zapret").join("windows"),
+            res.join("zapret").join("windows"),
+            res.join("..").join("..").join("resources").join("zapret").join("windows"),
+            res.join("..").join("resources").join("zapret").join("windows"),
+        ];
+        candidates
+            .into_iter()
+            .find(|p| p.join("strategies.json").exists())
+            .ok_or_else(|| "источник ассетов zapret не найден".to_string())?
+    };
+
+    let src_version = std::fs::read_to_string(bundled_version.join("source-info.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(|s| s.to_string()));
+
+    if runtime.join("bin").join("winws2.exe").exists() && runtime.join("strategies.json").exists() {
+        let cur_version = zapret_assets_version();
+        if src_version.is_none() || cur_version == src_version {
+            return Ok(());
+        }
+    }
+
+    std::fs::create_dir_all(&runtime).map_err(|e| e.to_string())?;
+    fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+        std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let ft = entry.file_type().map_err(|e| e.to_string())?;
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            if ft.is_dir() {
+                copy_dir(&from, &to)?;
+            } else {
+                // не перезаписываем пользовательские списки
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.ends_with("-user.txt") && to.exists() {
+                    continue;
+                }
+                std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+    copy_dir(&bundled_version, &runtime)?;
+
+    // пользовательские списки-заглушки
+    let lists = runtime.join("lists");
+    let _ = std::fs::create_dir_all(&lists);
+    if !lists.join("ipset-exclude-user.txt").exists() {
+        let _ = std::fs::write(lists.join("ipset-exclude-user.txt"), "203.0.113.113/32\n");
+    }
+    if !lists.join("list-general-user.txt").exists() {
+        let _ = std::fs::write(
+            lists.join("list-general-user.txt"),
+            "# Never leave this file empty\ndomain.example.abc\n",
+        );
+    }
+    if !lists.join("list-exclude-user.txt").exists() {
+        let _ = std::fs::write(lists.join("list-exclude-user.txt"), "domain.example.abc\n");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- TG control
+
+async fn tg_start_impl(state: &AppState) -> Result<bool, String> {
+    if *state.tg_running.lock().unwrap() {
+        return Ok(true);
+    }
+    let view = state.config.lock().unwrap().tg.clone();
+    let pc = build_proxy_config(&view)?;
+    let sink: Arc<dyn tg_core::server::LogSink> = Arc::new(UiLogSink {
+        logs: state.logs.clone(),
+    });
+    match tg_core::server::serve(pc, sink).await {
+        Ok(handle) => {
+            *state.tg_handle.lock().unwrap() = Some(handle);
+            *state.tg_running.lock().unwrap() = true;
+            state.push_log(format!(
+                "[tg] прокси запущен на {}:{}",
+                view.host, view.port
+            ));
+            Ok(true)
+        }
+        Err(e) => {
+            let msg = if e.to_lowercase().contains("address already in use")
+                || e.contains("10048")
+                || e.to_lowercase().contains("os error 10048")
+            {
+                format!(
+                    "порт {}:{} уже занят другим процессом (возможно, старый TgWsProxy). Смените порт в разделе Telegram Proxy.",
+                    view.host, view.port
+                )
+            } else {
+                e
+            };
+            state.push_log(format!("[tg] ошибка запуска: {msg}"));
+            Err(msg)
+        }
+    }
+}
+
+fn tg_stop_impl(state: &AppState) -> bool {
+    if let Some(mut h) = state.tg_handle.lock().unwrap().take() {
+        tg_core::server::stop_handle(&mut h);
+    }
+    *state.tg_running.lock().unwrap() = false;
+    state.push_log("[tg] прокси остановлен".into());
+    false
+}
+
+// ---------------------------------------------------------------- commands
 
 #[tauri::command]
 fn get_dashboard(state: State<'_, AppState>) -> Dashboard {
     let cfg = state.config.lock().unwrap().clone();
+    let running = *state.tg_running.lock().unwrap();
+    let stats_summary = if running {
+        state
+            .tg_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|h| h.stats_snapshot().summary())
+    } else {
+        None
+    };
+    let mut zapret = zapret_status_impl();
+    zapret.strategy_id = cfg.zapret_strategy.clone();
     Dashboard {
         platform: current_os().to_string(),
         features: platform_features(),
         tg: TgStatus {
-            running: *state.tg_running.lock().unwrap(),
+            running,
             host: cfg.tg.host.clone(),
             port: cfg.tg.port,
             link: tg_link_for(&cfg.tg),
-            stats_summary: None,
+            stats_summary,
         },
-        zapret: zapret_status_inner(),
+        zapret,
         config: cfg,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        zapret_assets_version: zapret_assets_version(),
     }
 }
 
@@ -243,163 +651,255 @@ fn tg_get_link(state: State<'_, AppState>) -> String {
     tg_link_for(&cfg.tg)
 }
 
-/// Вкл/выкл TG. При enabled вызывает tg_core::serve; при disabled — handle.stop().
 #[tauri::command]
 async fn tg_set_enabled(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
     if enabled {
-        let cfg_view = state.config.lock().unwrap().tg.clone();
-        let mut pc = tg_core::ProxyConfig::default();
-        pc.host = cfg_view.host.clone();
-        pc.port = cfg_view.port;
-        pc.secret = cfg_view.secret.clone();
-        pc.pool_size = cfg_view.pool_size;
-        let sink: std::sync::Arc<dyn tg_core::server::LogSink> =
-            std::sync::Arc::new(NullLogSinkAdapter);
-        match tg_core::server::serve(pc, sink).await {
-            Ok(handle) => {
-                *state.tg_handle.lock().unwrap() = Some(handle);
-                *state.tg_running.lock().unwrap() = true;
-                state.push_log("[tg] запущен".into());
-                Ok(true)
-            }
-            Err(e) => {
-                state.push_log(format!("[tg] ошибка запуска: {e}"));
-                Err(e)
-            }
-        }
+        tg_start_impl(&state).await
     } else {
-        if let Some(mut h) = state.tg_handle.lock().unwrap().take() {
-            tg_core::server::stop_handle(&mut h);
-        }
-        *state.tg_running.lock().unwrap() = false;
-        state.push_log("[tg] остановлен".into());
-        Ok(false)
+        Ok(tg_stop_impl(&state))
     }
 }
 
 #[tauri::command]
-fn tg_update_config(state: State<'_, AppState>, host: String, port: u16, secret: String) -> Result<(), String> {
+fn tg_get_stats(state: State<'_, AppState>) -> Option<String> {
+    state
+        .tg_handle
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|h| h.stats_snapshot().summary())
+}
+
+#[tauri::command]
+fn tg_generate_secret() -> String {
+    tg_core::config::generate_secret_hex()
+}
+
+#[tauri::command]
+async fn tg_update_config(
+    state: State<'_, AppState>,
+    host: String,
+    port: u16,
+    secret: String,
+    pool_size: Option<usize>,
+    fallback_cfproxy: Option<bool>,
+    cfproxy_h2_media: Option<bool>,
+    disable_secure: Option<bool>,
+    fake_tls_domain: Option<String>,
+    force_test_dc: Option<bool>,
+    proxy_protocol: Option<bool>,
+    cfproxy_user_domains: Option<Vec<String>>,
+    cfproxy_worker_domains: Option<Vec<String>>,
+    dc_redirects: Option<Vec<String>>,
+) -> Result<(), String> {
     if secret.len() != 32 || !secret.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("секрет должен быть 32 hex-символа".into());
     }
-    let mut cfg = state.config.lock().unwrap();
-    cfg.tg.host = host;
-    cfg.tg.port = port;
-    cfg.tg.secret = secret;
+    if host.trim().is_empty() {
+        return Err("хост не может быть пустым".into());
+    }
+    if port == 0 {
+        return Err("порт должен быть 1..65535".into());
+    }
+    if let Some(list) = &dc_redirects {
+        tg_core::parse_dc_ip_list(list)?;
+    }
+    if let Some(domain) = &fake_tls_domain {
+        if !domain.is_empty() && !tg_core::cf_domains::is_valid_domain(domain) {
+            return Err(format!("некорректный домен Fake TLS: {domain}"));
+        }
+    }
+    let was_running = *state.tg_running.lock().unwrap();
+    {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.tg.host = host;
+        cfg.tg.port = port;
+        cfg.tg.secret = secret;
+        if let Some(v) = pool_size {
+            cfg.tg.pool_size = v;
+        }
+        if let Some(v) = fallback_cfproxy {
+            cfg.tg.fallback_cfproxy = v;
+        }
+        if let Some(v) = cfproxy_h2_media {
+            cfg.tg.cfproxy_h2_media = v;
+        }
+        if let Some(v) = disable_secure {
+            cfg.tg.disable_secure = v;
+        }
+        if let Some(v) = fake_tls_domain {
+            cfg.tg.fake_tls_domain = v;
+        }
+        if let Some(v) = force_test_dc {
+            cfg.tg.force_test_dc = v;
+        }
+        if let Some(v) = proxy_protocol {
+            cfg.tg.proxy_protocol = v;
+        }
+        if let Some(v) = cfproxy_user_domains {
+            cfg.tg.cfproxy_user_domains = v;
+        }
+        if let Some(v) = cfproxy_worker_domains {
+            cfg.tg.cfproxy_worker_domains = v;
+        }
+        if let Some(v) = dc_redirects {
+            cfg.tg.dc_redirects = v;
+        }
+    }
+    state.save();
+    // Перезапуск при смене настроек, если прокси был запущен.
+    if was_running {
+        tg_stop_impl(&state);
+        let _ = tg_start_impl(&state).await;
+    }
     Ok(())
 }
 
 #[tauri::command]
-fn zapret_status() -> ZapretStatus {
-    zapret_status_inner()
-}
-
-/// Статус службы NodusZapret через `sc query`. На не-Windows — честный error.
-fn zapret_status_inner() -> ZapretStatus {
-    zapret_status_impl()
-}
-
-#[cfg(windows)]
-fn zapret_status_impl() -> ZapretStatus {
-    match Command::new("sc").args(["query", "NodusZapret"]).output() {
-        Ok(out) => {
-            let text = String::from_utf8_lossy(&out.stdout).to_string();
-            if out.status.success() && text.contains("RUNNING") {
-                ZapretStatus {
-                    service_state: "running".into(),
-                    strategy_id: None,
-                    detail: text.trim().lines().last().unwrap_or("").to_string(),
-                }
-            } else if out.status.success() {
-                ZapretStatus {
-                    service_state: "stopped".into(),
-                    strategy_id: None,
-                    detail: "служба установлена, остановлена".into(),
-                }
-            } else {
-                ZapretStatus {
-                    service_state: "not_installed".into(),
-                    strategy_id: None,
-                    detail: "служба NodusZapret не установлена".into(),
-                }
-            }
+fn update_app_settings(
+    state: State<'_, AppState>,
+    tg_enabled_on_start: Option<bool>,
+    zapret_enabled_on_start: Option<bool>,
+    stop_zapret_on_exit: Option<bool>,
+    check_updates_on_start: Option<bool>,
+) -> Result<(), String> {
+    {
+        let mut cfg = state.config.lock().unwrap();
+        if let Some(v) = tg_enabled_on_start {
+            cfg.tg_enabled_on_start = v;
         }
-        Err(e) => ZapretStatus {
-            service_state: "error".into(),
-            strategy_id: None,
-            detail: e.to_string(),
-        },
+        if let Some(v) = zapret_enabled_on_start {
+            cfg.zapret_enabled_on_start = v;
+        }
+        if let Some(v) = stop_zapret_on_exit {
+            cfg.stop_zapret_on_exit = v;
+        }
+        if let Some(v) = check_updates_on_start {
+            cfg.check_updates_on_start = v;
+        }
     }
+    state.save();
+    Ok(())
 }
 
-
-#[cfg(not(target_os = "windows"))]
-fn zapret_status_impl() -> ZapretStatus {
-    ZapretStatus {
-        service_state: "error".into(),
-        strategy_id: None,
-        detail: format!(
-            "zapret поддерживается только на Windows (текущая ОС: {})",
-            current_os()
-        ),
-    }
+#[tauri::command]
+fn zapret_status(state: State<'_, AppState>) -> ZapretStatus {
+    let mut s = zapret_status_impl();
+    s.strategy_id = state.config.lock().unwrap().zapret_strategy.clone();
+    s
 }
 
-/// Применение стратегии zapret (этап 6 брифа): вызов nodus-admin-helper.exe
-/// (install-service --strategy <id>) через ShellExecuteW runas, ACL службы
-/// для старт/стоп без UAC, TCP timestamps — внутри хелпера.
+#[tauri::command]
+fn get_strategies() -> Vec<StrategyInfo> {
+    strategies_list()
+}
+
 #[tauri::command]
 fn zapret_apply(state: State<'_, AppState>, strategy_id: String) -> Result<(), String> {
-    if strategy_id.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' || c == '(' || c == ')')) {
-        return Err(format!("Недопустимый id стратегии: {strategy_id}"));
-    }
     if current_os() != "windows" {
         return Err("zapret поддерживается только на Windows".into());
     }
-    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|x| x.to_path_buf())).unwrap_or_default();
-    let mut helper = exe_dir.join("nodus-admin-helper.exe");
-    if !helper.exists() {
-        let dev = exe_dir.join("..").join("helper").join("target").join("debug").join("nodus-admin-helper.exe");
-        if dev.exists() { helper = dev; }
+    let valid = strategies_list().iter().any(|s| s.id == strategy_id);
+    if !valid {
+        return Err(format!("неизвестная стратегия: {strategy_id}"));
     }
-    if !helper.exists() {
-        return Err(format!("nodus-admin-helper.exe не найден (искали {})", helper.display()));
-    }
-    let verb = "RunAs";
-    let (gf_mode, ytw_mode) = {
+    let (gf_mode, gf_tcp, gf_udp, ytw, ipset) = {
         let c = state.config.lock().unwrap();
-        (c.game_filter_mode.clone(), c.youtube_ws_mode.clone())
+        (
+            c.game_filter_mode.clone(),
+            c.game_filter_tcp_range.clone(),
+            c.game_filter_udp_range.clone(),
+            c.youtube_ws_mode.clone(),
+            c.ipset_filter_mode.clone(),
+        )
     };
-    let gf_tcp = if gf_mode == "disabled" || gf_mode == "udp-only" { "12".to_string() } else { "1024-65535".to_string() };
-    let gf_udp = if gf_mode == "disabled" || gf_mode == "tcp-only" { "12".to_string() } else { "1024-65535".to_string() };
-    let ps = format!(
-        "Start-Process -FilePath '{}' -ArgumentList 'install-service','--strategy','{}','--game-filter-tcp','{}','--game-filter-udp','{}','--youtube-ws-mode','{}' -Verb {} -Wait -PassThru | Select-Object -ExpandProperty ExitCode",
-        helper.display(),
-        strategy_id.replace('\'', "'\'"),
-        gf_tcp,
-        gf_udp,
-        ytw_mode,
-        verb
-    );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &ps])
-        .output()
-        .map_err(|e| e.to_string())?;
-    let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if code == "0" {
+    let (tcp_range, udp_range) = match gf_mode.as_str() {
+        "all" => (gf_tcp, gf_udp),
+        "tcp" => (gf_tcp, "12".to_string()),
+        "udp" => ("12".to_string(), gf_udp),
+        _ => ("12".to_string(), "12".to_string()),
+    };
+    let args = vec![
+        "install-service".to_string(),
+        "--strategy".to_string(),
+        strategy_id.clone(),
+        "--game-filter-tcp".to_string(),
+        tcp_range,
+        "--game-filter-udp".to_string(),
+        udp_range,
+        "--youtube-ws-mode".to_string(),
+        ytw,
+        "--ipset-mode".to_string(),
+        ipset,
+    ];
+    run_helper(&args)?;
+    {
         let mut cfg = state.config.lock().unwrap();
         cfg.zapret_strategy = Some(strategy_id.clone());
-        Ok(())
-    } else {
-        Err(format!("helper завершился с кодом {}{}", code, if out.stderr.is_empty() { String::new() } else { format!(": {}", String::from_utf8_lossy(&out.stderr)) }))
     }
+    state.save();
+    state.push_log(format!("[zapret] применена стратегия {strategy_id}"));
+    Ok(())
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct DiagItem {
-    pub name: String,
-    pub ok: bool,
-    pub detail: String,
+#[tauri::command]
+fn zapret_remove_service(state: State<'_, AppState>) -> Result<(), String> {
+    if current_os() != "windows" {
+        return Err("zapret поддерживается только на Windows".into());
+    }
+    run_helper(&["remove-service".to_string()])?;
+    state.push_log("[zapret] служба удалена".into());
+    Ok(())
+}
+
+#[tauri::command]
+fn zapret_start_service() -> Result<(), String> {
+    run_helper(&["start-service".to_string()])
+}
+
+#[tauri::command]
+fn zapret_stop_service() -> Result<(), String> {
+    run_helper(&["stop-service".to_string()])
+}
+
+#[tauri::command]
+fn zapret_set_options(
+    state: State<'_, AppState>,
+    game_filter_mode: Option<String>,
+    game_filter_tcp_range: Option<String>,
+    game_filter_udp_range: Option<String>,
+    youtube_ws_mode: Option<String>,
+    ipset_filter_mode: Option<String>,
+) -> Result<(), String> {
+    {
+        let mut cfg = state.config.lock().unwrap();
+        if let Some(v) = game_filter_mode {
+            if !matches!(v.as_str(), "disabled" | "all" | "tcp" | "udp") {
+                return Err(format!("некорректный режим Game Filter: {v}"));
+            }
+            cfg.game_filter_mode = v;
+        }
+        if let Some(v) = game_filter_tcp_range {
+            cfg.game_filter_tcp_range = v;
+        }
+        if let Some(v) = game_filter_udp_range {
+            cfg.game_filter_udp_range = v;
+        }
+        if let Some(v) = youtube_ws_mode {
+            if !matches!(v.as_str(), "disabled" | "ws-fake" | "ws-disorder" | "ws-disorder2") {
+                return Err(format!("некорректный режим YouTube WS: {v}"));
+            }
+            cfg.youtube_ws_mode = v;
+        }
+        if let Some(v) = ipset_filter_mode {
+            if !matches!(v.as_str(), "loaded" | "none" | "any") {
+                return Err(format!("некорректный режим IPSet: {v}"));
+            }
+            cfg.ipset_filter_mode = v;
+        }
+    }
+    state.save();
+    Ok(())
 }
 
 #[tauri::command]
@@ -410,58 +910,103 @@ fn get_diagnostics() -> Vec<DiagItem> {
 #[cfg(windows)]
 fn diag_impl() -> Vec<DiagItem> {
     let mut out = Vec::new();
-    // BFE
-    let bfe = std::process::Command::new("sc").args(["query", "BFE"]).output();
-    let bfe_ok = bfe.as_ref().map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("RUNNING")).unwrap_or(false);
-    out.push(DiagItem { name: "BFE (Base Filtering Engine)".into(), ok: bfe_ok, detail: if bfe_ok { "запущен".into() } else { "не запущен или недоступен".into() } });
 
-    // TCP timestamps
-    let ts = std::process::Command::new("netsh").args(["interface", "tcp", "show", "global"]).output();
-    let ts_ok = ts.as_ref().map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("timestamps") && String::from_utf8_lossy(&o.stdout).to_lowercase().contains("enabled")).unwrap_or(false);
-    out.push(DiagItem { name: "TCP timestamps".into(), ok: ts_ok, detail: if ts_ok { "включены".into() } else { "выключены (нужны для zapret)".into() } });
+    let bfe = Command::new("sc").args(["query", "BFE"]).output();
+    let bfe_ok = bfe
+        .as_ref()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("RUNNING"))
+        .unwrap_or(false);
+    out.push(DiagItem {
+        name: "BFE (Base Filtering Engine)".into(),
+        ok: bfe_ok,
+        detail: if bfe_ok { "запущен".into() } else { "не запущен или недоступен".into() },
+    });
 
-    // conflicting processes
-    let tasklist = std::process::Command::new("tasklist").output().map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase()).unwrap_or_default();
-    for (name, label) in [("adguardsvc.exe", "AdGuard"), ("smartbyte", "SmartByte"), ("kns", "Killer")] {
+    let ts = Command::new("netsh").args(["interface", "tcp", "show", "global"]).output();
+    let ts_text = ts
+        .as_ref()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase())
+        .unwrap_or_default();
+    let ts_ok = ts_text.contains("timestamps") && ts_text.contains("enabled");
+    out.push(DiagItem {
+        name: "TCP timestamps".into(),
+        ok: ts_ok,
+        detail: if ts_ok { "включены".into() } else { "выключены (нужны для zapret)".into() },
+    });
+
+    let tasklist = Command::new("tasklist")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase())
+        .unwrap_or_default();
+    for (name, label) in [
+        ("adguardsvc.exe", "AdGuard"),
+        ("smartbyte", "SmartByte"),
+        ("kns", "Killer"),
+        ("tracsrvwrapper", "Check Point"),
+    ] {
         let present = tasklist.contains(name);
-        out.push(DiagItem { name: label.into(), ok: !present, detail: if present { "обнаружен — может мешать".into() } else { "не обнаружен".into() } });
+        out.push(DiagItem {
+            name: label.into(),
+            ok: !present,
+            detail: if present { "обнаружен — может мешать".into() } else { "не обнаружен".into() },
+        });
     }
 
-    // cyrillic in path
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-    let cyr = exe.chars().any(|c| (c as u32) >= 0x0400 && (c as u32) <= 0x04FF);
-    out.push(DiagItem { name: "Кириллица в пути".into(), ok: !cyr, detail: if cyr { "путь содержит кириллицу — возможны проблемы".into() } else { "нет".into() } });
+    // Конфликтующие службы (апстримный zapret, GoodbyeDPI, winws).
+    for svc in ["zapret", "GoodbyeDPI", "winws1", "winws2"] {
+        let exists = Command::new("sc")
+            .args(["query", svc])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if exists {
+            out.push(DiagItem {
+                name: format!("Служба {svc}"),
+                ok: false,
+                detail: "найдена — возможен конфликт с NodusZapret".into(),
+            });
+        }
+    }
+
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let cyr = exe.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+    out.push(DiagItem {
+        name: "Кириллица в пути".into(),
+        ok: !cyr,
+        detail: if cyr { "путь содержит кириллицу — возможны проблемы".into() } else { "нет".into() },
+    });
+
+    let one_drive = exe.to_lowercase().contains("onedrive");
+    out.push(DiagItem {
+        name: "OneDrive в пути".into(),
+        ok: !one_drive,
+        detail: if one_drive { "приложение в OneDrive — возможны проблемы".into() } else { "нет".into() },
+    });
+
+    // Порт TG-прокси: занят ли другим процессом.
+    let port_free = std::net::TcpListener::bind("127.0.0.1:1443").is_ok();
+    out.push(DiagItem {
+        name: "Порт 1443".into(),
+        ok: port_free,
+        detail: if port_free {
+            "свободен".into()
+        } else {
+            "занят другим процессом (возможно, старый TgWsProxy) — смените порт в Telegram Proxy".into()
+        },
+    });
 
     out
 }
 
 #[cfg(not(windows))]
 fn diag_impl() -> Vec<DiagItem> {
-    vec![DiagItem { name: "Диагностика".into(), ok: false, detail: "доступна только на Windows".into() }]
-}
-
-#[tauri::command]
-fn get_strategies() -> Vec<String> {
-    #[cfg(windows)]
-    {
-        let runtime = std::path::PathBuf::from(
-            std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into()),
-        )
-        .join("NODUS")
-        .join("zapret");
-        let path = runtime.join("strategies.json");
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(arr) = v.get("strategies").and_then(|x| x.as_array()) {
-                    return arr
-                        .iter()
-                        .filter_map(|s| s.get("id").and_then(|x| x.as_str()).map(|x| x.to_string()))
-                        .collect();
-                }
-            }
-        }
-    }
-    vec!["general".into()]
+    vec![DiagItem {
+        name: "Диагностика".into(),
+        ok: false,
+        detail: "доступна только на Windows".into(),
+    }]
 }
 
 #[tauri::command]
@@ -469,16 +1014,68 @@ fn get_logs(state: State<'_, AppState>) -> Vec<String> {
     state.logs.lock().unwrap().iter().cloned().collect()
 }
 
-// ---------------------------------------------------------------- log sink adapter
-
-struct NullLogSinkAdapter;
-impl tg_core::server::LogSink for NullLogSinkAdapter {
-    fn log(&self, _level: tg_core::server::LogLevel, _message: String) {}
+#[tauri::command]
+fn export_logs(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let logs = state.logs.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
+    std::fs::write(&path, logs).map_err(|e| e.to_string())
 }
 
-// ---------------------------------------------------------------- tray + запуск
+#[tauri::command]
+fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+        let name = "NODUS";
+        if enabled {
+            let val = format!("\"{}\"", exe.display());
+            let status = Command::new("reg")
+                .args(["add", key, "/v", name, "/t", "REG_SZ", "/d", &val, "/f"])
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err("reg add failed".into());
+            }
+        } else {
+            let _ = Command::new("reg")
+                .args(["delete", key, "/v", name, "/f"])
+                .status();
+        }
+        state.config.lock().unwrap().autostart = enabled;
+        state.save();
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (state, enabled);
+        Err("autostart поддерживается только на Windows".into())
+    }
+}
 
-fn open_main_window(app: &tauri::AppHandle) {
+#[tauri::command]
+fn open_tg_link(state: State<'_, AppState>) -> Result<(), String> {
+    let link = {
+        let cfg = state.config.lock().unwrap();
+        tg_link_for(&cfg.tg)
+    };
+    #[cfg(windows)]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", &link])
+            .status()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = link;
+        Err("открытие ссылки поддерживается только на Windows".into())
+    }
+}
+
+// ---------------------------------------------------------------- tray + run
+
+fn open_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.set_focus();
@@ -491,75 +1088,58 @@ fn open_main_window(app: &tauri::AppHandle) {
         .build();
 }
 
-#[cfg(windows)]
-fn provision_zapret_assets() -> Result<(), String> {
-    let runtime = std::path::PathBuf::from(
-        std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into()),
-    )
-    .join("NODUS")
-    .join("zapret");
-    if runtime.join("strategies.json").exists() {
-        return Ok(()); // уже есть
-    }
-    std::fs::create_dir_all(&runtime).map_err(|e| e.to_string())?;
-
-    // Источник: рядом с exe (prod) или dev-путь.
-    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|x| x.to_path_buf())).unwrap_or_default();
-    let mut src = exe_dir.join("resources").join("zapret");
-    if !src.join("strategies.json").exists() {
-        let dev = exe_dir.join("..").join("..").join("resources").join("zapret");
-        if dev.join("strategies.json").exists() { src = dev; }
-    }
-    if !src.join("strategies.json").exists() {
-        return Err("источник ассетов zapret не найден".into());
-    }
-    // рекурсивное копирование
-    fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
-        std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
-        for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let ft = entry.file_type().map_err(|e| e.to_string())?;
-            let from = entry.path();
-            let to = dst.join(entry.file_name());
-            if ft.is_dir() {
-                copy_dir(&from, &to)?;
-            } else {
-                std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
+fn tray_toggle_tg(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let cur = *st.tg_running.lock().unwrap();
+    let enabled = !cur;
+    if enabled {
+        let _ = tg_stop_impl(&st);
+        let logs = st.logs.clone();
+        let cfg = st.config.lock().unwrap().tg.clone();
+        let app_owned = app.clone();
+        // запуск в фоне: команда async, из sync-контекста трея
+        tauri::async_runtime::spawn(async move {
+            let pc = match build_proxy_config(&cfg) {
+                Ok(p) => p,
+                Err(e) => {
+                    push_log_arc(&logs, format!("[tg] ошибка конфига: {e}"));
+                    return;
+                }
+            };
+            let sink: Arc<dyn tg_core::server::LogSink> = Arc::new(UiLogSink { logs: logs.clone() });
+            match tg_core::server::serve(pc, sink).await {
+                Ok(handle) => {
+                    let st = app_owned.state::<AppState>();
+                    *st.tg_handle.lock().unwrap() = Some(handle);
+                    *st.tg_running.lock().unwrap() = true;
+                    push_log_arc(&logs, "[tg] прокси запущен (трей)".into());
+                }
+                Err(e) => push_log_arc(&logs, format!("[tg] ошибка запуска: {e}")),
             }
-        }
-        Ok(())
+        });
+    } else {
+        tg_stop_impl(&st);
     }
-    copy_dir(&src, &runtime)
 }
 
-#[tauri::command]
-fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+fn tray_copy_link(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let link = {
+        let cfg = st.config.lock().unwrap();
+        tg_link_for(&cfg.tg)
+    };
     #[cfg(windows)]
     {
-        use std::process::Command;
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-        let name = "NODUS";
-        if enabled {
-            let val = format!("\"{}\"", exe.display());
-            let status = Command::new("reg")
-                .args(["add", key, "/v", name, "/t", "REG_SZ", "/d", &val, "/f"])
-                .status()
-                .map_err(|e| e.to_string())?;
-            if !status.success() { return Err("reg add failed".into()); }
-        } else {
-            let _ = Command::new("reg").args(["delete", key, "/v", name, "/f"]).status();
-        }
-        state.config.lock().unwrap().autostart = enabled;
-        Ok(())
+        let _ = Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Set-Clipboard -Value $env:NODUS_LINK"])
+            .env("NODUS_LINK", link)
+            .status();
     }
     #[cfg(not(windows))]
     {
-        let _ = (state, enabled);
-        Err("autostart поддерживается только на Windows (пока)".into())
+        let _ = link;
     }
 }
-
 
 pub fn run() {
     #[cfg(windows)]
@@ -580,9 +1160,10 @@ pub fn run() {
             std::process::exit(0);
         }
     }
+
     let config = AppConfig::default();
     let state = AppState::new(config);
-    state.push_log("[app] NODUS starter: каркас запущен".into());
+    state.push_log("[app] NODUS запущен".into());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -591,21 +1172,39 @@ pub fn run() {
             get_dashboard,
             tg_get_link,
             tg_set_enabled,
+            tg_get_stats,
+            tg_generate_secret,
             tg_update_config,
             zapret_status,
             zapret_apply,
+            zapret_remove_service,
+            zapret_start_service,
+            zapret_stop_service,
+            zapret_set_options,
+            update_app_settings,
             get_diagnostics,
             get_strategies,
             set_autostart,
-            get_logs
+            get_logs,
+            export_logs,
+            open_tg_link
         ])
         .setup(|app| {
-            // --- провижининг ассетов zapret (Windows: %ProgramData%\NODUS\zapret) ---
             #[cfg(windows)]
             {
-                let _ = provision_zapret_assets();
+                if let Err(e) = provision_zapret_assets() {
+                    let st = app.state::<AppState>();
+                    st.push_log(format!("[zapret] ассеты не скопированы: {e}"));
+                }
             }
-            // --- конфиг: загрузка из app_config_dir/config.json ---
+
+            // лог-файл в app_log_dir
+            if let Ok(dir) = app.path().app_log_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                *LOG_FILE.lock().unwrap() = Some(dir.join("nodus.log"));
+            }
+
+            // конфиг
             if let Ok(dir) = app.path().app_config_dir() {
                 let path = dir.join("config.json");
                 let mut cfg = AppConfig::load_from(&path);
@@ -613,10 +1212,12 @@ pub fn run() {
                     cfg.platform = Some(current_os().to_string());
                 }
                 let st = app.state::<AppState>();
+                *st.config_path.lock().unwrap() = Some(path.clone());
                 *st.config.lock().unwrap() = cfg.clone();
                 let _ = cfg.save_to(&path);
             }
-            // --- трей ---
+
+            // трей
             let open_item = MenuItem::with_id(app, "open", "Открыть NODUS", true, None::<&str>)?;
             let tg_item = MenuItem::with_id(app, "tg_toggle", "Telegram Proxy: вкл/выкл", true, None::<&str>)?;
             let zapret_item = MenuItem::with_id(app, "zapret_toggle", "Zapret: вкл/выкл", true, None::<&str>)?;
@@ -633,16 +1234,25 @@ pub fn run() {
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        QUITTING.store(true, Ordering::Relaxed);
+                        app.exit(0);
+                    }
                     "open" => open_main_window(app),
-                    "tg_toggle" => {
+                    "tg_toggle" => tray_toggle_tg(app),
+                    "zapret_toggle" => {
                         let st = app.state::<AppState>();
-                        let cur = *st.tg_running.lock().unwrap();
-                        let _ = tg_set_enabled(st, !cur);
+                        let status = zapret_status_impl();
+                        let res = if status.service_state == "running" {
+                            run_helper(&["stop-service".to_string()])
+                        } else {
+                            run_helper(&["start-service".to_string()])
+                        };
+                        if let Err(e) = res {
+                            st.push_log(format!("[zapret] трей: {e}"));
+                        }
                     }
-                    "tg_copy" => {
-                        // TODO(agent): копирование в буфер (plugin clipboard-manager или WebView clipboard API)
-                    }
+                    "tg_copy" => tray_copy_link(app),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -656,6 +1266,40 @@ pub fn run() {
                     }
                 })
                 .build(app)?;
+
+            // автозапуск сервисов при старте
+            let st = app.state::<AppState>();
+            let (tg_on, zapret_on) = {
+                let c = st.config.lock().unwrap();
+                (c.tg_enabled_on_start, c.zapret_enabled_on_start)
+            };
+            if tg_on {
+                let logs = st.logs.clone();
+                let view = st.config.lock().unwrap().tg.clone();
+                let app_owned = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(pc) = build_proxy_config(&view) {
+                        let sink: Arc<dyn tg_core::server::LogSink> =
+                            Arc::new(UiLogSink { logs: logs.clone() });
+                        match tg_core::server::serve(pc, sink).await {
+                            Ok(handle) => {
+                                let st = app_owned.state::<AppState>();
+                                *st.tg_handle.lock().unwrap() = Some(handle);
+                                *st.tg_running.lock().unwrap() = true;
+                                push_log_arc(&logs, "[tg] прокси запущен при старте".into());
+                            }
+                            Err(e) => push_log_arc(&logs, format!("[tg] старт: {e}")),
+                        }
+                    }
+                });
+            }
+            if zapret_on {
+                let status = zapret_status_impl();
+                if status.service_state == "stopped" {
+                    let _ = run_helper(&["start-service".to_string()]);
+                }
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -666,21 +1310,26 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building NODUS")
-        .run(|app_handle, event| {
-            if let tauri::RunEvent::Exit = event {
+        .run(|app_handle, event| match event {
+            tauri::RunEvent::ExitRequested { api, .. } => {
+                if !QUITTING.load(Ordering::Relaxed) {
+                    api.prevent_exit();
+                }
+            }
+            tauri::RunEvent::Exit => {
                 let state = app_handle.state::<AppState>();
                 let stop = state.config.lock().unwrap().stop_zapret_on_exit;
                 if stop {
                     #[cfg(windows)]
                     {
-                        let _ = std::process::Command::new("sc").args(["stop", "NodusZapret"]).status();
+                        let _ = Command::new("sc").args(["stop", SERVICE_NAME]).status();
                     }
                 }
-                let mut h = state.tg_handle.lock().unwrap();
-                if let Some(handle) = h.take() {
-                    let mut hh = handle;
-                    tg_core::server::stop_handle(&mut hh);
+                let taken = { state.tg_handle.lock().unwrap().take() };
+                if let Some(mut handle) = taken {
+                    tg_core::server::stop_handle(&mut handle);
                 }
             }
+            _ => {}
         });
 }

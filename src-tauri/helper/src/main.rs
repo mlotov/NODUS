@@ -1,5 +1,5 @@
 //! nodus-admin-helper — маленький elevated-бинарь NODUS (Windows).
-//! Только allowlist подкоманд.
+//! Только allowlist подкоманд, никаких произвольных команд.
 
 use std::env;
 use std::fs;
@@ -7,6 +7,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 const SERVICE_NAME: &str = "NodusZapret";
+const SERVICE_DISPLAY: &str = "NODUS Zapret";
+const SERVICE_DESC: &str = "Zapret DPI bypass software";
+const STRATEGY_REG_VALUE: &str = "nodus-strategy";
+
+/// SDDL: SYSTEM и администраторы — полный доступ; интерактивные пользователи
+/// (IU) и службы (SU) — query/start/stop без UAC.
+const SERVICE_SDDL: &str = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWRPWPLOCRRC;;;SU)";
 
 fn run(cmd: &mut Command) -> ExitStatus {
     match cmd.status() {
@@ -18,15 +25,56 @@ fn run(cmd: &mut Command) -> ExitStatus {
     }
 }
 
+fn run_quiet(cmd: &mut Command) -> bool {
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
 fn is_valid_strategy_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 80
-        && id.chars()
+        && id
+            .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' ' | '(' | ')'))
 }
 
+fn is_valid_range(range: &str) -> bool {
+    if range.is_empty() || range.len() > 200 {
+        return false;
+    }
+    for item in range.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            return false;
+        }
+        let parts: Vec<&str> = item.split('-').collect();
+        if parts.len() > 2 {
+            return false;
+        }
+        for p in &parts {
+            if p.is_empty() || p.len() > 5 || !p.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            match p.parse::<u32>() {
+                Ok(v) if v >= 1 && v <= 65535 => {}
+                _ => return false,
+            }
+        }
+        if parts.len() == 2 {
+            let a: u32 = parts[0].parse().unwrap_or(0);
+            let b: u32 = parts[1].parse().unwrap_or(0);
+            if a > b {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_valid_ipset_mode(mode: &str) -> bool {
+    matches!(mode, "loaded" | "none" | "any")
+}
+
 fn runtime_dir() -> PathBuf {
-    // %ProgramData%\NODUS\zapret\ (Windows). Fallback: next to exe.
     if let Ok(pd) = env::var("ProgramData") {
         return PathBuf::from(pd).join("NODUS").join("zapret");
     }
@@ -43,23 +91,29 @@ fn find_strategy(runtime: &Path, id: &str) -> Option<String> {
     let arr = v.get("strategies")?.as_array()?;
     for s in arr {
         if s.get("id").and_then(|x| x.as_str()) == Some(id) {
-            return s.get("args_template").and_then(|x| x.as_str()).map(|x| x.to_string());
+            return s
+                .get("args_template")
+                .and_then(|x| x.as_str())
+                .map(|x| x.to_string());
         }
     }
     None
 }
 
+/// Подстановка плейсхолдеров ровно как `:service_install` в апстриме.
 fn substitute(template: &str, game_tcp: &str, game_udp: &str, ytw_mode: &str) -> String {
+    // Строки из :youtube_ws_status апстрима (дословно).
     let (yt_opts, yt_profile) = match ytw_mode {
         "disabled" => (String::new(), String::new()),
         "ws-fake" => (
-            "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"..\\lua\\wssize-retry.lua\"".to_string(),
+            "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"..\\lua\\wssize-retry.lua\" --blob=gz:0x00000000".to_string(),
             "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --lua-desync=wssize_first_retry --lua-desync=wssize_fixer:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero --new".to_string(),
         ),
         "ws-disorder2" => (
             "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"..\\lua\\wssize-retry.lua\"".to_string(),
             "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --lua-desync=wssize_first_retry --lua-desync=wssize_fixer:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero --new".to_string(),
         ),
+        // ws-disorder (по умолчанию)
         _ => (
             "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"..\\lua\\wssize-retry.lua\"".to_string(),
             "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --lua-desync=wssize_first_retry --lua-desync=wssize_fixer:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero --new".to_string(),
@@ -72,63 +126,177 @@ fn substitute(template: &str, game_tcp: &str, game_udp: &str, ytw_mode: &str) ->
         .replace("{YoutubeWSProfile}", &yt_profile)
 }
 
+/// Переключение ipset-файлов в рантайм-копии (семантика `:ipset_switch`).
+fn apply_ipset_mode(runtime: &Path, mode: &str) -> Result<(), String> {
+    let lists = runtime.join("lists");
+    let list_file = lists.join("ipset-all.txt");
+    let backup = lists.join("ipset-all.txt.backup");
+    match mode {
+        "none" => {
+            if list_file.exists() && !backup.exists() {
+                fs::rename(&list_file, &backup).map_err(|e| e.to_string())?;
+            }
+            fs::write(&list_file, "203.0.113.113/32\n").map_err(|e| e.to_string())?;
+        }
+        "any" => {
+            fs::write(&list_file, "").map_err(|e| e.to_string())?;
+        }
+        "loaded" => {
+            if backup.exists() {
+                let _ = fs::remove_file(&list_file);
+                fs::rename(&backup, &list_file).map_err(|e| e.to_string())?;
+            } else if !list_file.exists() {
+                return Err("no backup to restore: ipset-all.txt.backup missing".into());
+            }
+        }
+        _ => return Err(format!("invalid ipset mode: {mode}")),
+    }
+    Ok(())
+}
+
+/// Создать пользовательские списки-заглушки, если их нет (как `:load_user_lists`).
+fn ensure_user_lists(runtime: &Path) {
+    let lists = runtime.join("lists");
+    let _ = fs::create_dir_all(&lists);
+    let ipset_exclude = lists.join("ipset-exclude-user.txt");
+    if !ipset_exclude.exists() {
+        let _ = fs::write(&ipset_exclude, "203.0.113.113/32\n");
+    }
+    let general = lists.join("list-general-user.txt");
+    if !general.exists() {
+        let _ = fs::write(&general, "# Never leave this file empty\ndomain.example.abc\n");
+    }
+    let exclude = lists.join("list-exclude-user.txt");
+    if !exclude.exists() {
+        let _ = fs::write(&exclude, "domain.example.abc\n");
+    }
+}
+
+fn enable_tcp_timestamps() {
+    let _ = Command::new("netsh")
+        .args(["interface", "tcp", "set", "global", "timestamps=enabled"])
+        .status();
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(|s| s.as_str()) else {
-        eprintln!("usage: nodus-admin-helper <install-service|remove-service|enable-tcp-timestamps> [--strategy <id>]");
+        eprintln!("usage: nodus-admin-helper <install-service|remove-service|start-service|stop-service|enable-tcp-timestamps|set-ipset-mode> [options]");
         std::process::exit(2);
+    };
+
+    let arg_value = |name: &str| -> Option<String> {
+        args.windows(2)
+            .find(|w| w[0] == name)
+            .map(|w| w[1].clone())
     };
 
     match cmd {
         "enable-tcp-timestamps" => {
             let status = run(Command::new("netsh").args([
-                "interface", "tcp", "set", "global", "timestamps=enabled",
+                "interface",
+                "tcp",
+                "set",
+                "global",
+                "timestamps=enabled",
             ]));
             std::process::exit(if status.success() { 0 } else { 1 });
         }
+        "set-ipset-mode" => {
+            let mode = arg_value("--mode").unwrap_or_default();
+            if !is_valid_ipset_mode(&mode) {
+                eprintln!("invalid --mode: {mode}");
+                std::process::exit(2);
+            }
+            let runtime = runtime_dir();
+            match apply_ipset_mode(&runtime, &mode) {
+                Ok(()) => std::process::exit(0),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "start-service" => {
+            let status = run(Command::new("sc").args(["start", SERVICE_NAME]));
+            std::process::exit(if status.success() { 0 } else { 1 });
+        }
+        "stop-service" => {
+            let status = run(Command::new("sc").args(["stop", SERVICE_NAME]));
+            std::process::exit(if status.success() { 0 } else { 1 });
+        }
         "remove-service" => {
-            let _ = run(Command::new("sc").args(["stop", SERVICE_NAME]));
+            let _ = run_quiet(Command::new("sc").args(["stop", SERVICE_NAME]));
             let status = run(Command::new("sc").args(["delete", SERVICE_NAME]));
+            // Если осталась служба драйвера WinDivert без процесса — тоже чистим.
+            let _ = run_quiet(Command::new("sc").args(["stop", "WinDivert"]));
+            let _ = run_quiet(Command::new("sc").args(["delete", "WinDivert"]));
             std::process::exit(if status.success() { 0 } else { 1 });
         }
         "install-service" => {
-            let strategy = args
-                .windows(2)
-                .find(|w| w[0] == "--strategy")
-                .map(|w| w[1].as_str());
-            let Some(strategy) = strategy else {
+            let Some(strategy) = arg_value("--strategy") else {
                 eprintln!("install-service requires --strategy <id>");
                 std::process::exit(2);
             };
-            if !is_valid_strategy_id(strategy) {
+            if !is_valid_strategy_id(&strategy) {
                 eprintln!("invalid strategy id: {strategy}");
                 std::process::exit(2);
             }
-            let game_tcp = args.windows(2).find(|w| w[0] == "--game-filter-tcp").map(|w| w[1].as_str()).unwrap_or("12");
-            let game_udp = args.windows(2).find(|w| w[0] == "--game-filter-udp").map(|w| w[1].as_str()).unwrap_or("12");
-            let ytw_mode = args.windows(2).find(|w| w[0] == "--youtube-ws-mode").map(|w| w[1].as_str()).unwrap_or("ws-disorder");
+            let game_tcp = arg_value("--game-filter-tcp").unwrap_or_else(|| "12".into());
+            let game_udp = arg_value("--game-filter-udp").unwrap_or_else(|| "12".into());
+            let ytw_mode = arg_value("--youtube-ws-mode").unwrap_or_else(|| "ws-disorder".into());
+            let ipset_mode = arg_value("--ipset-mode").unwrap_or_else(|| "loaded".into());
+
+            if !is_valid_range(&game_tcp) || !is_valid_range(&game_udp) {
+                eprintln!("invalid game filter range");
+                std::process::exit(2);
+            }
+            if !matches!(
+                ytw_mode.as_str(),
+                "disabled" | "ws-fake" | "ws-disorder" | "ws-disorder2"
+            ) {
+                eprintln!("invalid youtube ws mode: {ytw_mode}");
+                std::process::exit(2);
+            }
+            if !is_valid_ipset_mode(&ipset_mode) {
+                eprintln!("invalid ipset mode: {ipset_mode}");
+                std::process::exit(2);
+            }
 
             let runtime = runtime_dir();
             let bin = runtime.join("bin").join("winws2.exe");
-            let template = match find_strategy(&runtime, strategy) {
+            if !bin.exists() {
+                eprintln!("winws2.exe not found at {}", bin.display());
+                std::process::exit(3);
+            }
+            let template = match find_strategy(&runtime, &strategy) {
                 Some(t) => t,
                 None => {
                     eprintln!("strategy not found in strategies.json: {strategy}");
                     std::process::exit(4);
                 }
             };
-            let args_str = substitute(&template, game_tcp, game_udp, ytw_mode);
 
-            // stop/delete existing
-            let _ = run(Command::new("sc").args(["stop", SERVICE_NAME]));
-            let _ = run(Command::new("sc").args(["delete", SERVICE_NAME]));
+            ensure_user_lists(&runtime);
+            if let Err(e) = apply_ipset_mode(&runtime, &ipset_mode) {
+                eprintln!("ipset: {e}");
+                std::process::exit(5);
+            }
 
-            // binPath: "winws2.exe" --chdir "<runtime>" <args>
+            let args_str = substitute(&template, &game_tcp, &game_udp, &ytw_mode);
+
+            // Останавливаем и удаляем прежнюю службу.
+            let _ = run_quiet(Command::new("sc").args(["stop", SERVICE_NAME]));
+            let _ = run_quiet(Command::new("sc").args(["delete", SERVICE_NAME]));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+
+            // binPath: "C:\...\bin\winws2.exe" --chdir "C:\...\bin" <args с экранированными кавычками>
+            let escaped_args = args_str.replace('"', "\\\"");
             let bin_path = format!(
                 "\"{}\" --chdir \"{}\" {}",
                 bin.display(),
-                runtime.display(),
-                args_str
+                runtime.join("bin").display(),
+                escaped_args
             );
 
             let status = run(Command::new("sc").args([
@@ -137,26 +305,39 @@ fn main() {
                 "binPath=",
                 &bin_path,
                 "DisplayName=",
-                "NODUS Zapret",
+                SERVICE_DISPLAY,
                 "start=",
                 "auto",
             ]));
             if !status.success() {
+                eprintln!("sc create failed");
                 std::process::exit(1);
             }
 
-            let _ = run(Command::new("sc").args([
+            let _ = run_quiet(Command::new("sc").args([
                 "description",
                 SERVICE_NAME,
-                "NODUS Zapret (winws2)",
+                SERVICE_DESC,
             ]));
 
-            // tcp timestamps
-            let _ = run(Command::new("netsh").args([
-                "interface", "tcp", "set", "global", "timestamps=enabled",
+            // ACL: старт/стоп без UAC для интерактивных пользователей.
+            let _ = run_quiet(Command::new("sc").args(["sdset", SERVICE_NAME, SERVICE_SDDL]));
+
+            // Имя стратегии в реестр (как апстрим, свой ключ).
+            let _ = run_quiet(Command::new("reg").args([
+                "add",
+                &format!("HKLM\\System\\CurrentControlSet\\Services\\{SERVICE_NAME}"),
+                "/v",
+                STRATEGY_REG_VALUE,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &strategy,
+                "/f",
             ]));
 
-            // start
+            enable_tcp_timestamps();
+
             let status = run(Command::new("sc").args(["start", SERVICE_NAME]));
             std::process::exit(if status.success() { 0 } else { 1 });
         }

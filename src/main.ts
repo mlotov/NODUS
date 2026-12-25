@@ -1,10 +1,6 @@
 import "./styles.css";
-import { api, type Dashboard } from "./api";
+import { api, type Dashboard, type DiagItem, type StrategyInfo } from "./api";
 import { check } from "@tauri-apps/plugin-updater";
-
-// Стартовый UI NODUS: каркас окна по брифу (раздел 7). Агент доводит разделы
-// Zapret/Telegram/Logs/Settings до полного брифа; эта разметка — опорная точка,
-// а не финальный дизайн.
 
 const app = document.querySelector<HTMLDivElement>("#app");
 if (!app) throw new Error("#app not found");
@@ -28,14 +24,17 @@ app.innerHTML = `
           <h2>Zapret <span class="hint">(YouTube / Discord)</span></h2>
           <p><span id="zapret-dot" class="dot"></span> <span id="zapret-state">…</span></p>
           <p class="muted" id="zapret-detail"></p>
-          <p class="muted small" id="platform"></p>
-          <button id="zapret-refresh">Обновить статус</button>
+          <p class="muted small" id="zapret-strategy"></p>
+          <div class="row">
+            <button id="zapret-toggle">Вкл / выкл</button>
+            <button id="zapret-refresh">Обновить статус</button>
+          </div>
         </div>
         <div class="card">
           <h2>Telegram Proxy</h2>
           <p><span id="tg-dot" class="dot"></span> <span id="tg-state">…</span></p>
           <p class="muted" id="tg-endpoint"></p>
-          <p class="muted" id="tg-stats"></p>
+          <p class="muted small" id="tg-stats"></p>
           <label class="row">
             <input type="checkbox" id="tg-enabled" /> включён
           </label>
@@ -45,48 +44,118 @@ app.innerHTML = `
           </div>
         </div>
       </div>
-      <p class="muted small">
-        Подсказка: для zapret в браузере должен быть включён безопасный DNS (Secure DNS) —
-        как в README апстрима Flowseal/zapret-discord-youtube.
-      </p>
+      <div class="card">
+        <h2>Общее</h2>
+        <label class="row"><input type="checkbox" id="autostart" /> Автозапуск приложения</label>
+        <p class="muted small" id="platform"></p>
+        <p class="muted small" id="versions"></p>
+      </div>
     </section>
 
     <section data-view="zapret" hidden>
       <h2>Zapret</h2>
       <p class="muted" id="zapret-platform-note"></p>
-      <p class="muted">
-        Стартер: стратегия и установка службы — этап 6 разработки (см. бриф).
-        Здесь появятся: выбор стратегии, Game Filter, YouTube WS, IPSet Filter,
-        кнопки «Применить и перезапустить службу» / «Удалить службу» / «Диагностика».
-      </p>
-      <label class="row">
-        Стратегия
-        <select id="strategy-select">
-          <option value="general">general</option>
-        </select>
+      <label class="row">Стратегия
+        <select id="strategy-select"></select>
       </label>
-      <button id="zapret-apply">Применить стратегию</button>
-      <button id="diag-run">Диагностика</button>
+      <div class="grid2">
+        <label class="row">Game Filter
+          <select id="game-filter-mode">
+            <option value="disabled">disabled</option>
+            <option value="all">all (TCP + UDP)</option>
+            <option value="tcp">tcp</option>
+            <option value="udp">udp</option>
+          </select>
+        </label>
+        <label class="row">IPSet Filter
+          <select id="ipset-mode">
+            <option value="loaded">loaded</option>
+            <option value="none">none</option>
+            <option value="any">any</option>
+          </select>
+        </label>
+        <label class="row">TCP диапазон
+          <input id="game-tcp-range" type="text" placeholder="1024-65535" />
+        </label>
+        <label class="row">UDP диапазон
+          <input id="game-udp-range" type="text" placeholder="1024-65535" />
+        </label>
+        <label class="row">YouTube WS
+          <select id="youtube-ws-mode">
+            <option value="ws-disorder">ws-disorder</option>
+            <option value="disabled">disabled</option>
+            <option value="ws-fake">ws-fake</option>
+            <option value="ws-disorder2">ws-disorder2</option>
+          </select>
+        </label>
+      </div>
+      <p class="muted small">Смена стратегии/опций требует пересоздания службы (UAC один раз на действие).</p>
+      <div class="row">
+        <button id="zapret-apply">Применить и перезапустить службу</button>
+        <button id="zapret-remove">Удалить службу</button>
+        <button id="diag-run">Диагностика</button>
+      </div>
       <ul id="diag-list" class="diag"></ul>
     </section>
 
     <section data-view="telegram" hidden>
       <h2>Telegram Proxy</h2>
-      <p class="muted">
-        Полная форма настроек (порт, секрет, DC-редиректы, расширенные CF/Fake TLS) —
-        этап 4 брифа. Сейчас доступны тумблер и ссылка на вкладке «Обзор».
-      </p>
+      <div class="grid2">
+        <label class="row">Хост <input id="tg-host" type="text" /></label>
+        <label class="row">Порт <input id="tg-port" type="number" min="1" max="65535" /></label>
+        <label class="row">Секрет
+          <span class="row-inline">
+            <input id="tg-secret" type="password" />
+            <button id="tg-secret-show" type="button">Показать</button>
+            <button id="tg-secret-gen" type="button">Сгенерировать новый</button>
+          </span>
+        </label>
+        <label class="row">Размер пула <input id="tg-pool" type="number" min="0" max="32" /></label>
+      </div>
+      <p class="muted small" id="tg-link-preview"></p>
+      <details>
+        <summary>Расширенные</summary>
+        <div class="grid2">
+          <label class="row"><input type="checkbox" id="tg-cf" /> CF-proxy fallback</label>
+          <label class="row"><input type="checkbox" id="tg-h2" /> H2 для медиа</label>
+          <label class="row"><input type="checkbox" id="tg-insecure" /> Не-безопасный режим (порт 80)</label>
+          <label class="row"><input type="checkbox" id="tg-testdc" /> force-test-dc</label>
+          <label class="row"><input type="checkbox" id="tg-pp" /> PROXY protocol</label>
+          <label class="row">Fake TLS домен <input id="tg-faketls" type="text" placeholder="example.com" /></label>
+        </div>
+        <label class="row">DC-редиректы (строки DC:IP)
+          <textarea id="tg-dc-redirects" rows="3" placeholder="2:149.154.167.220"></textarea>
+        </label>
+        <label class="row">CF-proxy домены пользователя
+          <textarea id="tg-cf-domains" rows="2"></textarea>
+        </label>
+        <label class="row">CF-воркеры
+          <textarea id="tg-cf-workers" rows="2"></textarea>
+        </label>
+      </details>
+      <div class="row">
+        <button id="tg-save">Сохранить настройки</button>
+      </div>
+      <p class="muted small" id="tg-stats-full"></p>
     </section>
 
     <section data-view="logs" hidden>
       <h2>Журналы</h2>
       <pre id="logs" class="logs"></pre>
-      <button id="logs-refresh">Обновить</button>
+      <div class="row">
+        <button id="logs-refresh">Обновить</button>
+        <button id="logs-export">Экспорт</button>
+      </div>
     </section>
 
     <section data-view="settings" hidden>
       <h2>Настройки</h2>
-      <p class="muted">Автозапуск и прочее — этапы 4–8 брифа.</p>
+      <label class="row"><input type="checkbox" id="set-tg-start" /> Запускать TG-прокси при старте</label>
+      <label class="row"><input type="checkbox" id="set-zapret-start" /> Запускать службу zapret при старте</label>
+      <label class="row"><input type="checkbox" id="set-stop-zapret" /> Останавливать службу zapret при выходе</label>
+      <label class="row"><input type="checkbox" id="set-check-updates" /> Проверять обновления при старте</label>
+      <div class="row"><button id="settings-save">Сохранить</button></div>
+      <p class="muted small" id="settings-info"></p>
     </section>
   </main>
 
@@ -98,31 +167,74 @@ function setStatus(text: string) {
   statusbar.textContent = text;
 }
 
+let current: Dashboard | null = null;
+let strategies: StrategyInfo[] = [];
+
+function el<T extends HTMLElement>(sel: string): T {
+  return document.querySelector<T>(sel)!;
+}
+
+function esc(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+}
+
 async function refresh() {
   try {
     const d: Dashboard = await api.getDashboard();
-    const zapretDot = document.querySelector<HTMLElement>("#zapret-dot")!;
-    const tgDot = document.querySelector<HTMLElement>("#tg-dot")!;
+    current = d;
+
+    const zapretDot = el("#zapret-dot");
     zapretDot.className = "dot " + (d.zapret.service_state === "running" ? "on" : d.zapret.service_state === "error" ? "err" : "");
-    document.querySelector("#zapret-state")!.textContent =
-      d.zapret.service_state === "running"
-        ? "служба запущена"
-        : d.zapret.service_state;
-    document.querySelector("#zapret-detail")!.textContent = d.zapret.detail;
+    el("#zapret-state").textContent =
+      d.zapret.service_state === "running" ? "служба запущена" : d.zapret.service_state === "stopped" ? "служба остановлена" : d.zapret.service_state === "not_installed" ? "служба не установлена" : "ошибка";
+    el("#zapret-detail").textContent = d.zapret.detail;
+    el("#zapret-strategy").textContent = d.zapret.strategy_id ? `стратегия: ${d.zapret.strategy_id}` : "стратегия не выбрана";
 
-    document.querySelector("#platform")!.textContent = `платформа: ${d.platform}`;
-    const note = document.querySelector("#zapret-platform-note");
-    if (note) {
-      note.textContent = "Windows: служба NodusZapret + winws2/WinDivert, стратегии из strategies.json.";
-    }
+    el("#tg-dot").className = "dot " + (d.tg.running ? "on" : "");
+    el("#tg-state").textContent = d.tg.running ? "работает" : "выключен";
+    el("#tg-endpoint").textContent = `${d.tg.host}:${d.tg.port}`;
+    el("#tg-stats").textContent = d.tg.stats_summary ?? "";
+    el<HTMLInputElement>("#tg-enabled").checked = d.tg.running;
 
-    tgDot.className = "dot " + (d.tg.running ? "on" : "");
-    document.querySelector("#tg-state")!.textContent = d.tg.running ? "работает" : "выключен";
-    document.querySelector("#tg-endpoint")!.textContent = `${d.tg.host}:${d.tg.port}`;
-    document.querySelector("#tg-stats")!.textContent = d.tg.stats_summary ?? "";
-    (document.querySelector<HTMLInputElement>("#tg-enabled")!).checked = d.tg.running;
+    el("#platform").textContent = `платформа: ${d.platform}`;
+    el("#versions").textContent = `NODUS ${d.app_version} · zapret-ассеты: ${d.zapret_assets_version ?? "неизвестно"}`;
+    el<HTMLInputElement>("#autostart").checked = d.config.autostart;
+
+    el("#zapret-platform-note").textContent = d.features.windows_service
+      ? "Windows: служба NodusZapret + winws2/WinDivert, стратегии из strategies.json."
+      : "zapret доступен только на Windows.";
+
+    // форма zapret
+    el<HTMLSelectElement>("#game-filter-mode").value = d.config.game_filter_mode;
+    el<HTMLSelectElement>("#ipset-mode").value = d.config.ipset_filter_mode;
+    el<HTMLSelectElement>("#youtube-ws-mode").value = d.config.youtube_ws_mode;
+    el<HTMLInputElement>("#game-tcp-range").value = d.config.game_filter_tcp_range;
+    el<HTMLInputElement>("#game-udp-range").value = d.config.game_filter_udp_range;
+
+    // форма TG
+    el<HTMLInputElement>("#tg-host").value = d.config.tg.host;
+    el<HTMLInputElement>("#tg-port").value = String(d.config.tg.port);
+    el<HTMLInputElement>("#tg-secret").value = d.config.tg.secret;
+    el<HTMLInputElement>("#tg-pool").value = String(d.config.tg.pool_size);
+    el<HTMLInputElement>("#tg-cf").checked = d.config.tg.fallback_cfproxy;
+    el<HTMLInputElement>("#tg-h2").checked = d.config.tg.cfproxy_h2_media;
+    el<HTMLInputElement>("#tg-insecure").checked = d.config.tg.disable_secure;
+    el<HTMLInputElement>("#tg-testdc").checked = d.config.tg.force_test_dc;
+    el<HTMLInputElement>("#tg-pp").checked = d.config.tg.proxy_protocol;
+    el<HTMLInputElement>("#tg-faketls").value = d.config.tg.fake_tls_domain;
+    el<HTMLTextAreaElement>("#tg-dc-redirects").value = d.config.tg.dc_redirects.join("\n");
+    el<HTMLTextAreaElement>("#tg-cf-domains").value = d.config.tg.cfproxy_user_domains.join("\n");
+    el<HTMLTextAreaElement>("#tg-cf-workers").value = d.config.tg.cfproxy_worker_domains.join("\n");
+    el("#tg-link-preview").textContent = d.tg.link;
+
+    // настройки
+    el<HTMLInputElement>("#set-tg-start").checked = d.config.tg_enabled_on_start;
+    el<HTMLInputElement>("#set-zapret-start").checked = d.config.zapret_enabled_on_start;
+    el<HTMLInputElement>("#set-stop-zapret").checked = d.config.stop_zapret_on_exit;
+    el<HTMLInputElement>("#set-check-updates").checked = d.config.check_updates_on_start;
+
     setStatus("обновлено");
-    void loadStrategies();
+    await loadStrategies();
     if (d.config.check_updates_on_start) {
       void (async () => {
         try {
@@ -140,18 +252,19 @@ async function refresh() {
 
 async function loadStrategies() {
   try {
-    const list = await api.getStrategies();
-    const sel = document.querySelector<HTMLSelectElement>("#strategy-select");
-    if (!sel) return;
-    const cur = sel.value;
-    sel.innerHTML = list.map((s) => `<option value="${s}">${s}</option>`).join("");
-    if (list.includes(cur)) sel.value = cur;
+    strategies = await api.getStrategies();
+    const sel = el<HTMLSelectElement>("#strategy-select");
+    const cur = current?.config.zapret_strategy ?? sel.value;
+    sel.innerHTML = strategies
+      .map((s) => `<option value="${esc(s.id)}">${esc(s.id)}</option>`)
+      .join("");
+    if (strategies.some((s) => s.id === cur)) sel.value = cur;
   } catch {
     /* ignore */
   }
 }
 
-// --- переключение вкладок ---
+// --- вкладки ---
 document.querySelectorAll<HTMLButtonElement>("#tabs button").forEach((btn) => {
   btn.addEventListener("click", () => {
     document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
@@ -164,19 +277,33 @@ document.querySelectorAll<HTMLButtonElement>("#tabs button").forEach((btn) => {
   });
 });
 
-// --- обработчики ---
-document.querySelector("#zapret-refresh")?.addEventListener("click", () => void refresh());
-document.querySelector("#tg-enabled")?.addEventListener("change", async (ev) => {
+// --- обзор ---
+el("#zapret-refresh").addEventListener("click", () => void refresh());
+el("#zapret-toggle").addEventListener("click", async () => {
+  try {
+    if (current?.zapret.service_state === "running") {
+      await api.zapretStopService();
+      setStatus("служба остановлена");
+    } else {
+      await api.zapretStartService();
+      setStatus("служба запущена");
+    }
+  } catch (e) {
+    setStatus(String(e));
+  }
+  await refresh();
+});
+el("#tg-enabled").addEventListener("change", async (ev) => {
   const enabled = (ev.target as HTMLInputElement).checked;
   try {
     await api.tgSetEnabled(enabled);
-    setStatus(enabled ? "TG: запрос запуска отправлен" : "TG: запрос остановки отправлен");
+    setStatus(enabled ? "TG: прокси запущен" : "TG: прокси остановлен");
   } catch (e) {
     setStatus(`TG: ошибка: ${String(e)}`);
   }
   await refresh();
 });
-document.querySelector("#tg-copy")?.addEventListener("click", async () => {
+el("#tg-copy").addEventListener("click", async () => {
   try {
     const link = await api.tgGetLink();
     await navigator.clipboard.writeText(link);
@@ -185,37 +312,140 @@ document.querySelector("#tg-copy")?.addEventListener("click", async () => {
     setStatus(`Не удалось скопировать: ${String(e)}`);
   }
 });
-document.querySelector("#tg-open")?.addEventListener("click", async () => {
-  // TODO(agent): открыть tg:// через opener-плагин с разрешением только на tg://
-  setStatus("Открытие Telegram: этап интеграции opener");
-});
-document.querySelector("#zapret-apply")?.addEventListener("click", async () => {
-  const select = document.querySelector<HTMLSelectElement>("#strategy-select")!;
+el("#tg-open").addEventListener("click", async () => {
   try {
-    await api.zapretApply(select.value);
-    setStatus("стратегия применена");
+    await api.openTgLink();
+    setStatus("Открываю ссылку в Telegram");
   } catch (e) {
     setStatus(String(e));
   }
 });
-document.querySelector("#diag-run")?.addEventListener("click", async () => {
+el("#autostart").addEventListener("change", async (ev) => {
+  const enabled = (ev.target as HTMLInputElement).checked;
   try {
-    const items = await api.getDiagnostics();
-    const ul = document.querySelector<HTMLElement>("#diag-list")!;
-    ul.innerHTML = items.map((i) => `<li class="${i.ok ? "ok" : "bad"}">${i.name}: ${i.detail}</li>`).join("");
+    await api.setAutostart(enabled);
+    setStatus(enabled ? "автозапуск включён" : "автозапуск выключен");
+  } catch (e) {
+    setStatus(String(e));
+  }
+  await refresh();
+});
+
+// --- zapret ---
+el("#zapret-apply").addEventListener("click", async () => {
+  const strategy = el<HTMLSelectElement>("#strategy-select").value;
+  try {
+    await api.zapretSetOptions({
+      gameFilterMode: el<HTMLSelectElement>("#game-filter-mode").value,
+      gameFilterTcpRange: el<HTMLInputElement>("#game-tcp-range").value,
+      gameFilterUdpRange: el<HTMLInputElement>("#game-udp-range").value,
+      youtubeWsMode: el<HTMLSelectElement>("#youtube-ws-mode").value,
+      ipsetFilterMode: el<HTMLSelectElement>("#ipset-mode").value,
+    });
+    await api.zapretApply(strategy);
+    setStatus("стратегия применена");
+  } catch (e) {
+    setStatus(String(e));
+  }
+  await refresh();
+});
+el("#zapret-remove").addEventListener("click", async () => {
+  try {
+    await api.zapretRemoveService();
+    setStatus("служба удалена");
+  } catch (e) {
+    setStatus(String(e));
+  }
+  await refresh();
+});
+el("#diag-run").addEventListener("click", async () => {
+  try {
+    const items: DiagItem[] = await api.getDiagnostics();
+    el("#diag-list").innerHTML = items
+      .map((i) => `<li class="${i.ok ? "ok" : "bad"}">${esc(i.name)}: ${esc(i.detail)}</li>`)
+      .join("");
   } catch (e) {
     setStatus(String(e));
   }
 });
 
+// --- telegram ---
+el("#tg-secret-show").addEventListener("click", () => {
+  const input = el<HTMLInputElement>("#tg-secret");
+  input.type = input.type === "password" ? "text" : "password";
+});
+el("#tg-secret-gen").addEventListener("click", async () => {
+  if (!confirm("Сгенерировать новый секрет? Старая ссылка перестанет работать.")) return;
+  try {
+    el<HTMLInputElement>("#tg-secret").value = await api.tgGenerateSecret();
+    setStatus("секрет сгенерирован — сохраните настройки");
+  } catch (e) {
+    setStatus(String(e));
+  }
+});
+el("#tg-save").addEventListener("click", async () => {
+  const splitLines = (v: string) =>
+    v.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  try {
+    await api.tgUpdateConfig({
+      host: el<HTMLInputElement>("#tg-host").value.trim(),
+      port: Number(el<HTMLInputElement>("#tg-port").value),
+      secret: el<HTMLInputElement>("#tg-secret").value.trim(),
+      poolSize: Number(el<HTMLInputElement>("#tg-pool").value),
+      fallbackCfproxy: el<HTMLInputElement>("#tg-cf").checked,
+      cfproxyH2Media: el<HTMLInputElement>("#tg-h2").checked,
+      disableSecure: el<HTMLInputElement>("#tg-insecure").checked,
+      fakeTlsDomain: el<HTMLInputElement>("#tg-faketls").value.trim(),
+      forceTestDc: el<HTMLInputElement>("#tg-testdc").checked,
+      proxyProtocol: el<HTMLInputElement>("#tg-pp").checked,
+      cfproxyUserDomains: splitLines(el<HTMLTextAreaElement>("#tg-cf-domains").value),
+      cfproxyWorkerDomains: splitLines(el<HTMLTextAreaElement>("#tg-cf-workers").value),
+      dcRedirects: splitLines(el<HTMLTextAreaElement>("#tg-dc-redirects").value),
+    });
+    setStatus("настройки TG сохранены");
+  } catch (e) {
+    setStatus(String(e));
+  }
+  await refresh();
+});
+
+// --- настройки ---
+el("#settings-save").addEventListener("click", async () => {
+  try {
+    await api.updateAppSettings({
+      tgEnabledOnStart: el<HTMLInputElement>("#set-tg-start").checked,
+      zapretEnabledOnStart: el<HTMLInputElement>("#set-zapret-start").checked,
+      stopZapretOnExit: el<HTMLInputElement>("#set-stop-zapret").checked,
+      checkUpdatesOnStart: el<HTMLInputElement>("#set-check-updates").checked,
+    });
+    setStatus("настройки сохранены");
+  } catch (e) {
+    setStatus(String(e));
+  }
+  await refresh();
+});
+
+// --- логи ---
 async function refreshLogs() {
   try {
     const logs = await api.getLogs();
-    document.querySelector("#logs")!.textContent = logs.join("\n");
+    const pre = el("#logs");
+    pre.textContent = logs.join("\n");
+    pre.scrollTop = pre.scrollHeight;
   } catch (e) {
     setStatus(`Логи: ошибка: ${String(e)}`);
   }
 }
-document.querySelector("#logs-refresh")?.addEventListener("click", () => void refreshLogs());
+el("#logs-refresh").addEventListener("click", () => void refreshLogs());
+el("#logs-export").addEventListener("click", async () => {
+  const path = prompt("Куда сохранить журнал?", "nodus-logs.txt");
+  if (!path) return;
+  try {
+    await api.exportLogs(path);
+    setStatus(`журнал сохранён: ${path}`);
+  } catch (e) {
+    setStatus(String(e));
+  }
+});
 
 void refresh();

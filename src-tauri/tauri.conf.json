@@ -46,9 +46,10 @@
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ],
-    "resources": [
-      "../resources/zapret"
-    ],
+    "resources": {
+      "../resources/zapret/windows/": "resources/zapret/windows/",
+      "helper/target/release/nodus-admin-helper.exe": "nodus-admin-helper.exe"
+    },
     "windows": {
       "nsis": {
         "installMode": "perMachine"

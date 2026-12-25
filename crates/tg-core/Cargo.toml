@@ -12,12 +12,12 @@ aes = "0.8"
 sha2 = "0.10"
 rand = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", features = ["aws-lc-rs"] }
 webpki-roots = "0.26"
-tokio-tungstenite = "0.30"
 futures-util = "0.3"
 hex = "0.4"
 http = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 hmac = "0.12"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+base64 = "0.22"

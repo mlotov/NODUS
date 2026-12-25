@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "build:helper": "cargo build --release --manifest-path src-tauri/helper/Cargo.toml",
+    "prebuild": "npm run build:helper"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

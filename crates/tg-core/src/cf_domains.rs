@@ -95,6 +95,45 @@ pub fn normalize_domain_pool(domains: &[String]) -> Vec<String> {
     out
 }
 
+/// Загрузить и декодировать список CF-доменов с GitHub (как `_fetch_cfproxy_domain_list`).
+/// Возвращает нормализованный пул; пустой — если запрос не удался или доменов мало.
+pub async fn fetch_cfproxy_domains() -> Vec<String> {
+    let client = match reqwest::Client::builder()
+        .use_rustls_tls()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let resp = match client
+        .get(CFPROXY_DOMAINS_URL)
+        .header("User-Agent", "tg-ws-proxy")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+    let text = match resp.text().await {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let encoded: Vec<String> = text
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.to_string())
+        .collect();
+    let decoded: Vec<String> = encoded.iter().map(|d| decode_cf_domain(d)).collect();
+    let pool = normalize_domain_pool(&decoded);
+    if pool.len() >= CFPROXY_MIN_VALID_DOMAINS {
+        pool
+    } else {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

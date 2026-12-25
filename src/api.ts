@@ -1,8 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
 
-// Типы согласованы с DTO в src-tauri/src/lib.rs — агент расширяет команды,
-// не ломая эти сигнатуры без необходимости.
-
 export interface TgStatus {
   running: boolean;
   host: string;
@@ -23,21 +20,42 @@ export interface DiagItem {
   detail: string;
 }
 
+export interface StrategyInfo {
+  id: string;
+  file: string;
+}
+
 export interface ProxyConfigView {
   host: string;
   port: number;
   secret: string;
   pool_size: number;
+  fallback_cfproxy: boolean;
+  cfproxy_h2_media: boolean;
+  disable_secure: boolean;
+  fake_tls_domain: string;
+  force_test_dc: boolean;
+  proxy_protocol: boolean;
+  cfproxy_user_domains: string[];
+  cfproxy_worker_domains: string[];
+  dc_redirects: string[];
 }
 
 export interface AppConfig {
   schema_version: number;
   platform: string | null;
+  zapret_strategy: string | null;
+  game_filter_mode: string;
+  game_filter_tcp_range: string;
+  game_filter_udp_range: string;
+  youtube_ws_mode: string;
+  ipset_filter_mode: string;
   tg: ProxyConfigView;
   tg_enabled_on_start: boolean;
   zapret_enabled_on_start: boolean;
   stop_zapret_on_exit: boolean;
   check_updates_on_start: boolean;
+  autostart: boolean;
 }
 
 export interface PlatformFeatures {
@@ -54,20 +72,31 @@ export interface Dashboard {
   tg: TgStatus;
   zapret: ZapretStatus;
   config: AppConfig;
+  app_version: string;
+  zapret_assets_version: string | null;
 }
 
 export const api = {
   getDashboard: () => invoke<Dashboard>("get_dashboard"),
   tgGetLink: () => invoke<string>("tg_get_link"),
-  tgSetEnabled: (enabled: boolean) =>
-    invoke<boolean>("tg_set_enabled", { enabled }),
-  tgUpdateConfig: (host: string, port: number, secret: string) =>
-    invoke<void>("tg_update_config", { host, port, secret }),
+  tgSetEnabled: (enabled: boolean) => invoke<boolean>("tg_set_enabled", { enabled }),
+  tgGetStats: () => invoke<string | null>("tg_get_stats"),
+  tgGenerateSecret: () => invoke<string>("tg_generate_secret"),
+  tgUpdateConfig: (payload: Record<string, unknown>) =>
+    invoke<void>("tg_update_config", payload),
   zapretStatus: () => invoke<ZapretStatus>("zapret_status"),
-  zapretApply: (strategyId: string) =>
-    invoke<void>("zapret_apply", { strategyId }),
+  zapretApply: (strategyId: string) => invoke<void>("zapret_apply", { strategyId }),
+  zapretRemoveService: () => invoke<void>("zapret_remove_service"),
+  zapretStartService: () => invoke<void>("zapret_start_service"),
+  zapretStopService: () => invoke<void>("zapret_stop_service"),
+  zapretSetOptions: (payload: Record<string, unknown>) =>
+    invoke<void>("zapret_set_options", payload),
   getDiagnostics: () => invoke<DiagItem[]>("get_diagnostics"),
-  getStrategies: () => invoke<string[]>("get_strategies"),
+  getStrategies: () => invoke<StrategyInfo[]>("get_strategies"),
   setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
+  updateAppSettings: (payload: Record<string, unknown>) =>
+    invoke<void>("update_app_settings", payload),
   getLogs: () => invoke<string[]>("get_logs"),
+  exportLogs: (path: string) => invoke<void>("export_logs", { path }),
+  openTgLink: () => invoke<void>("open_tg_link"),
 };
