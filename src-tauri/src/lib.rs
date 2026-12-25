@@ -252,8 +252,8 @@ async fn tg_set_enabled(state: State<'_, AppState>, enabled: bool) -> Result<boo
             }
         }
     } else {
-        if let Some(h) = state.tg_handle.lock().unwrap().take() {
-            h.stop();
+        if let Some(mut h) = state.tg_handle.lock().unwrap().take() {
+            tg_core::server::stop_handle(&mut h);
         }
         *state.tg_running.lock().unwrap() = false;
         state.push_log("[tg] остановлен".into());

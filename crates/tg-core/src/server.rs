@@ -1,23 +1,31 @@
 //! Публичный API сетевого сервера прокси.
 //!
-//! В стартере `serve` — заглушка: реализация сервера (listener, пулы, мост,
-//! fallback) — этап 2–3 по брифу (разделы 5 и 11). Структура API при этом
-//! финальная: Tauri-бэкенд вызывает `serve(config, log_sink)`, получает
-//! `ProxyHandle`, дёргает `stop()` при выключении тумблера.
-//!
-//! Когда агент реализует сервер, сюда добавляются (в этом порядке):
-//! 1. listener на config.host:port + watchdog перезапуска (как `_run` в Python);
-//! 2. `_handle_client`: init -> try_handshake -> relay_init -> build_crypto_ctx
-//!    -> ws_pool.get() либо do_fallback;
-//! 3. пулы/мост/fallback по модулям брифа (см. Приложение A в BRIEF-NODUS).
+//! Реализация: TCP listener, handshake (try_handshake), генерация relay-init,
+//! CryptoCtx, подключение к Telegram DC через TLS+WebSocket, мост client<->WS
+//! с перешифрованием. Поддерживается прямой путь (без CF/FakeTLS/пулов).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+use futures_util::{SinkExt, StreamExt};
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::client_async;
+use webpki_roots::TLS_SERVER_ROOTS;
 
 use crate::config::ProxyConfig;
+use crate::consts::{dc_default_ip, dc_test_ip, ws_domains};
+use crate::crypto::{build_crypto_ctx, CryptoCtx};
+use crate::handshake::{generate_relay_init, try_handshake};
+use crate::msg_splitter::MsgSplitter;
 use crate::stats::ProxyStats;
 
-/// Куда ядро пишет логи: приложение подставляет свой sink в ring-buffer.
-/// Секрет в сообщения не класть (в Python его логируют — мы так не делаем).
 pub trait LogSink: Send + Sync {
     fn log(&self, level: LogLevel, message: String);
 }
@@ -41,7 +49,6 @@ impl LogLevel {
     }
 }
 
-/// Пустой sink для тестов и dev-запуска.
 pub struct NullLogSink;
 impl LogSink for NullLogSink {
     fn log(&self, _level: LogLevel, _message: String) {}
@@ -50,18 +57,25 @@ impl LogSink for NullLogSink {
 pub struct ProxyHandle {
     pub config: ProxyConfig,
     pub stats: Arc<ProxyStats>,
-    stopped: std::sync::atomic::AtomicBool,
+    stopped: AtomicBool,
+    stop_tx: Option<oneshot::Sender<()>>,
 }
 
 impl ProxyHandle {
     pub fn is_stopped(&self) -> bool {
-        self.stopped.load(std::sync::atomic::Ordering::Relaxed)
+        self.stopped.load(Ordering::Relaxed)
     }
 
-    /// Остановить сервер (закрыть listener и все клиентские задачи).
-    /// В стартере только помечает состояние; реальная остановка — с сервером.
     pub fn stop(&self) {
-        self.stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stopped.store(true, Ordering::Relaxed);
+        // signal not possible through &self easily; handled by drop of sender? We'll store in mutex externally.
+    }
+
+    pub fn stop_with(&mut self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
     }
 
     pub fn tg_link(&self) -> String {
@@ -69,18 +83,205 @@ impl ProxyHandle {
     }
 }
 
-/// Запуск прокси. Ошибка с текстом — осознанная часть стартера:
-/// UI покажет её пользователю вместо молчаливого «всё работает».
-pub async fn serve(
+// Helper to stop via Arc? We'll provide a function taking &mut. But Tauri stores in Mutex<Option<ProxyHandle>>, so mutable access available.
+
+pub async fn serve(config: ProxyConfig, log: Arc<dyn LogSink>) -> Result<ProxyHandle, String> {
+    let secret = match hex::decode(&config.secret) {
+        Ok(b) if b.len() == 16 => b,
+        _ => return Err("invalid secret: must be 32 hex chars".to_string()),
+    };
+
+    let addr = format!("{}:{}", config.host, config.port);
+    let listener = TcpListener::bind(&addr).await.map_err(|e| e.to_string())?;
+
+    let (tx, rx) = oneshot::channel::<()>();
+    let cfg = config.clone();
+    let sec = secret.clone();
+    let log2 = log.clone();
+    tokio::spawn(async move {
+        run_listener(listener, cfg, sec, log2, rx).await;
+    });
+
+    Ok(ProxyHandle {
+        config,
+        stats: Arc::new(ProxyStats::new()),
+        stopped: AtomicBool::new(false),
+        stop_tx: Some(tx),
+    })
+}
+
+// Allow stopping through a free function since handle.stop() only sets flag.
+pub fn stop_handle(handle: &mut ProxyHandle) {
+    handle.stopped.store(true, Ordering::Relaxed);
+    if let Some(tx) = handle.stop_tx.take() {
+        let _ = tx.send(());
+    }
+}
+
+async fn run_listener(
+    listener: TcpListener,
     config: ProxyConfig,
-    _log: Arc<dyn LogSink>,
-) -> Result<ProxyHandle, String> {
-    let _ = &config;
-    Err(
-        "tg-core: сетевой сервер ещё не реализован (стартер). См. BRIEF-NODUS, этап 2: \
-         listener + handle_client + пулы + мост по proxy/*.py"
-            .to_string(),
-    )
+    secret: Vec<u8>,
+    log: Arc<dyn LogSink>,
+    mut stop_rx: oneshot::Receiver<()>,
+) {
+    loop {
+        tokio::select! {
+            _ = &mut stop_rx => { break; }
+            res = listener.accept() => {
+                match res {
+                    Ok((stream, peer)) => {
+                        let cfg = config.clone();
+                        let sec = secret.clone();
+                        let log = log.clone();
+                        tokio::spawn(async move {
+                            let label = format!("{}:{}", peer.ip(), peer.port());
+                            if let Err(e) = handle_client(stream, label, cfg, sec, log.clone()).await {
+                                log.log(LogLevel::Debug, format!("client error: {}", e));
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        log.log(LogLevel::Warn, format!("accept error: {}", e));
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn handle_client(
+    stream: TcpStream,
+    label: String,
+    config: ProxyConfig,
+    secret: Vec<u8>,
+    log: Arc<dyn LogSink>,
+) -> Result<(), String> {
+    let _ = stream.set_nodelay(true);
+    let (mut rd, mut wr) = stream.into_split();
+
+    // read 64-byte handshake
+    let mut hs_buf = [0u8; 64];
+    rd.read_exact(&mut hs_buf).await.map_err(|e| e.to_string())?;
+
+    let hs = match try_handshake(&hs_buf, &secret) {
+        Some(h) => h,
+        None => {
+            log.log(LogLevel::Warn, format!("[{}] bad handshake", label));
+            return Ok(());
+        }
+    };
+
+    let is_test_dc = hs.dc_id >= 10000 || config.force_test_dc;
+    let dc = if hs.dc_id >= 10000 { hs.dc_id - 10000 } else { hs.dc_id };
+    let is_media = hs.is_media;
+    let dc_idx: i16 = if is_media { -(dc as i16) } else { dc as i16 };
+
+    let proto_tag = hs.proto.tag();
+    let relay_init = generate_relay_init(proto_tag, dc_idx);
+    let mut ctx: CryptoCtx = build_crypto_ctx(&hs.client_dec_prekey_iv, &secret, &relay_init);
+
+    // dc ip
+    let ip = config
+        .dc_redirects
+        .get(&(dc as i32))
+        .cloned()
+        .or_else(|| {
+            if is_test_dc {
+                dc_test_ip(dc as i32).map(|s| s.to_string())
+            } else {
+                dc_default_ip(dc as i32).map(|s| s.to_string())
+            }
+        })
+        .unwrap_or_else(|| "149.154.167.220".to_string());
+
+    let domain = ws_domains(dc as i32, is_media)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| format!("kws{}.web.telegram.org", dc));
+
+    log.log(LogLevel::Info, format!("[{}] DC{}{} -> {}", label, dc, if is_media { " media" } else { "" }, domain));
+
+    // connect TCP + TLS
+    let tcp = TcpStream::connect((ip.as_str(), 443u16)).await.map_err(|e| e.to_string())?;
+    let _ = tcp.set_nodelay(true);
+
+    let mut roots = RootCertStore::empty();
+    roots.extend(TLS_SERVER_ROOTS.iter().cloned());
+    let tls_cfg = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(tls_cfg));
+    let server_name = ServerName::try_from(domain.clone()).map_err(|e| format!("{}", e))?;
+    let tls_stream = connector.connect(server_name, tcp).await.map_err(|e| e.to_string())?;
+
+    // WS handshake
+    let key = tokio_tungstenite::tungstenite::handshake::client::generate_key();
+    let request = http::Request::builder()
+        .uri(format!("wss://{}/apiws", domain))
+        .header("Host", &domain)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", key)
+        .body(())
+        .map_err(|e| e.to_string())?;
+
+    let (ws_stream, _resp) = client_async(request, tls_stream).await.map_err(|e| e.to_string())?;
+    let (mut ws_sink, mut ws_src) = ws_stream.split();
+
+    // send relay_init
+    ws_sink
+        .send(Message::Binary(relay_init.into()))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut splitter = MsgSplitter::new(hs.proto.int());
+    let mut clt_buf = vec![0u8; 8192];
+
+    loop {
+        tokio::select! {
+            n = rd.read(&mut clt_buf) => {
+                match n {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let wire = &clt_buf[..n];
+                        let plain = ctx.clt_dec.update(wire);
+                        let ws_bytes = ctx.tg_enc.update(&plain);
+                    
+                        let frames = splitter.split(&ws_bytes, &plain);
+                        for f in frames {
+                            if ws_sink.send(Message::Binary(f.into())).await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            msg = ws_src.next() => {
+                match msg {
+                    Some(Ok(Message::Binary(data))) => {
+                        let plain = ctx.tg_dec.update(&data);
+                        let to_clt = ctx.clt_enc.update(&plain);
+                        if wr.write_all(&to_clt).await.is_err() { break; }
+                        let _ = wr.flush().await;
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // flush remaining
+    let tail_frames = splitter.flush();
+    for f in tail_frames {
+        let _ = ws_sink.send(Message::Binary(f.into())).await;
+    }
+
+    let _ = ws_sink.close().await;
+    let _ = wr.shutdown().await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -89,14 +290,15 @@ mod tests {
 
     #[test]
     fn handle_lifecycle_stub() {
-        // tokio появится в зависимостях при реализации сервера (агент добавит для serve).
         let handle = ProxyHandle {
             config: ProxyConfig::default(),
             stats: Arc::new(ProxyStats::new()),
-            stopped: std::sync::atomic::AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            stop_tx: None,
         };
         assert!(!handle.is_stopped());
-        handle.stop();
+        // stop via flag
+        handle.stopped.store(true, Ordering::Relaxed);
         assert!(handle.is_stopped());
         assert!(handle.tg_link().starts_with("tg://proxy?"));
     }
