@@ -50,6 +50,52 @@ pub fn current(root: &Path) -> Option<Pointer> {
     read_pointer(root, "current.json")
 }
 
+/// Резолвит указатель `current.json` в реальный каталог версии.
+/// Пустой/битый/небезопасный указатель → сам `root` (плоская bundled-раскладка).
+/// Относительный путь внутри `root` принимается только если там есть `bin\winws2.exe`.
+pub fn current_dir(root: &Path) -> PathBuf {
+    match current(root) {
+        Some(p) => resolve_pointer_dir(root, &p.dir),
+        None => root.to_path_buf(),
+    }
+}
+
+/// Валидация пути из указателя. Возвращает `root` при любом нарушении:
+/// абсолютный путь, диск (`C:`), `..`, корневой компонент, ADS (`:` в имени),
+/// выход за пределы `root`, отсутствие `bin\winws2.exe`.
+pub fn resolve_pointer_dir(root: &Path, dir: &str) -> PathBuf {
+    if dir.trim().is_empty() {
+        return root.to_path_buf();
+    }
+    let p = Path::new(dir);
+    if p.is_absolute() {
+        return root.to_path_buf();
+    }
+    for comp in p.components() {
+        match comp {
+            std::path::Component::ParentDir => return root.to_path_buf(),
+            std::path::Component::RootDir => return root.to_path_buf(),
+            std::path::Component::Prefix(_) => return root.to_path_buf(),
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(s) => {
+                let s = s.to_string_lossy();
+                if s.is_empty() || s.contains(':') {
+                    return root.to_path_buf();
+                }
+            }
+        }
+    }
+    let joined = root.join(p);
+    if !joined.starts_with(root) {
+        return root.to_path_buf();
+    }
+    if joined.join("bin").join("winws2.exe").exists() {
+        joined
+    } else {
+        root.to_path_buf()
+    }
+}
+
 pub fn previous(root: &Path) -> Option<Pointer> {
     read_pointer(root, "previous.json")
 }
@@ -83,7 +129,7 @@ pub fn migrate_user_lists(root: &Path, old_dir: &Path, new_dir: &Path) -> Result
     Ok(())
 }
 
-/// Удалить версии сверх current+previous (best-effort).
+/// Удалить версии сверх current+previous (best-effort), включая failed-*.
 pub fn cleanup_versions(root: &Path) {
     let keep: Vec<String> = [current(root), previous(root)]
         .into_iter()
@@ -97,9 +143,53 @@ pub fn cleanup_versions(root: &Path) {
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let rel = format!("versions/{name}");
-        if !keep.contains(&rel) && !name.starts_with("failed-") {
+        if !keep.contains(&rel) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
+    }
+}
+
+/// Снимок указателей current/previous (для транзакционного обновления/отката).
+#[derive(Debug, Clone)]
+pub struct PointerSnapshot {
+    pub current: Option<Pointer>,
+    pub previous: Option<Pointer>,
+}
+
+pub fn snapshot_pointers(root: &Path) -> PointerSnapshot {
+    PointerSnapshot {
+        current: current(root),
+        previous: previous(root),
+    }
+}
+
+/// Точное восстановление обоих указателей, включая удаление файла,
+/// если в снимке было None. Запись — atomic (tmp + rename).
+pub fn restore_pointers(root: &Path, snap: &PointerSnapshot) -> Result<(), String> {
+    // current
+    match &snap.current {
+        Some(p) => write_pointer(root, "current.json", p)?,
+        None => {
+            let _ = std::fs::remove_file(root.join("current.json"));
+        }
+    }
+    match &snap.previous {
+        Some(p) => write_pointer(root, "previous.json", p)?,
+        None => {
+            let _ = std::fs::remove_file(root.join("previous.json"));
+        }
+    }
+    Ok(())
+}
+
+/// Удалить устаревшие staging-каталоги (best-effort).
+pub fn cleanup_staging(root: &Path) {
+    let staging = root.join("staging");
+    let Ok(rd) = std::fs::read_dir(&staging) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let _ = std::fs::remove_dir_all(entry.path());
     }
 }
 
@@ -139,6 +229,113 @@ mod tests {
             version_dir_name("2.0.0", "d684dd566ff286a4"),
             "versions/2.0.0-d684dd56"
         );
+    }
+
+    #[test]
+    fn current_dir_empty_pointer_returns_root() {
+        let tmp = std::env::temp_dir().join(format!("nodus-cd-empty-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let p = Pointer {
+            version: "2.0.0".into(),
+            dir: String::new(),
+            sha256: String::new(),
+            installed_at: String::new(),
+            source: "bundled".into(),
+        };
+        write_pointer(&tmp, "current.json", &p).unwrap();
+        assert_eq!(current_dir(&tmp), tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn current_dir_rejects_traversal() {
+        let tmp = std::env::temp_dir().join(format!("nodus-cd-trav-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        for bad in ["../../evil", "C:\\Windows", "/etc", "versions/..", "versions:a"] {
+            let p = Pointer {
+                version: "x".into(),
+                dir: bad.into(),
+                sha256: String::new(),
+                installed_at: String::new(),
+                source: "downloaded".into(),
+            };
+            write_pointer(&tmp, "current.json", &p).unwrap();
+            assert_eq!(current_dir(&tmp), tmp, "bad dir should fall back: {bad}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn current_dir_resolves_version_with_bin() {
+        let tmp = std::env::temp_dir().join(format!("nodus-cd-ver-{}", std::process::id()));
+        let vdir = tmp.join("versions").join("2.1.0-abcd1234");
+        let _ = std::fs::create_dir_all(vdir.join("bin"));
+        let _ = std::fs::write(vdir.join("bin").join("winws2.exe"), b"");
+        let p = Pointer {
+            version: "2.1.0".into(),
+            dir: "versions/2.1.0-abcd1234".into(),
+            sha256: String::new(),
+            installed_at: String::new(),
+            source: "downloaded".into(),
+        };
+        write_pointer(&tmp, "current.json", &p).unwrap();
+        assert_eq!(current_dir(&tmp), vdir);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn current_dir_fallback_without_bin() {
+        let tmp = std::env::temp_dir().join(format!("nodus-cd-nobin-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let p = Pointer {
+            version: "2.1.0".into(),
+            dir: "versions/2.1.0-abcd1234".into(),
+            sha256: String::new(),
+            installed_at: String::new(),
+            source: "downloaded".into(),
+        };
+        write_pointer(&tmp, "current.json", &p).unwrap();
+        assert_eq!(current_dir(&tmp), tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn snapshot_restore_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("nodus-snap-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let cur = Pointer {
+            version: "2.0.0".into(),
+            dir: "versions/2.0.0-aaaa".into(),
+            sha256: String::new(),
+            installed_at: String::new(),
+            source: "downloaded".into(),
+        };
+        write_pointer(&tmp, "current.json", &cur).unwrap();
+        // previous = None
+        let snap = snapshot_pointers(&tmp);
+        assert!(snap.previous.is_none());
+        // create previous
+        let prev = Pointer {
+            version: "1.9.0".into(),
+            dir: "versions/1.9.0-bbbb".into(),
+            sha256: String::new(),
+            installed_at: String::new(),
+            source: "downloaded".into(),
+        };
+        write_pointer(&tmp, "previous.json", &prev).unwrap();
+        // now delete previous file to simulate None in snapshot? instead test restore to None
+        let snap2 = snapshot_pointers(&tmp);
+        assert!(snap2.previous.is_some());
+        // remove previous file
+        let _ = std::fs::remove_file(tmp.join("previous.json"));
+        // restore snap2 should recreate previous
+        restore_pointers(&tmp, &snap2).unwrap();
+        assert_eq!(previous(&tmp).unwrap().version, "1.9.0");
+        // restore snap (previous=None) should delete previous file
+        restore_pointers(&tmp, &snap).unwrap();
+        assert!(previous(&tmp).is_none());
+        assert_eq!(current(&tmp).unwrap().version, "2.0.0");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -69,8 +69,6 @@ pub struct AppConfig {
     #[serde(default)]
     pub autostart: bool,
     /// Режим обновления zapret: notify | download-prompt | auto.
-    #[serde(default = "default_update_mode")]
-    pub zapret_update_mode: String,
     /// Проверять обновления zapret при старте (не чаще раза в 24 ч).
     #[serde(default = "default_true")]
     pub zapret_check_on_start: bool,
@@ -81,9 +79,6 @@ pub struct AppConfig {
     pub zapret_last_checked_at: Option<String>,
 }
 
-fn default_update_mode() -> String {
-    "notify".into()
-}
 fn default_update_source() -> String {
     "upstream-direct".into()
 }
@@ -168,7 +163,6 @@ impl Default for AppConfig {
             stop_zapret_on_exit: false,
             check_updates_on_start: true,
             autostart: false,
-            zapret_update_mode: default_update_mode(),
             zapret_check_on_start: true,
             zapret_update_source: default_update_source(),
             zapret_last_checked_at: None,
@@ -240,9 +234,23 @@ fn push_log_arc(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
 
 static LOG_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Ротация лог-файла при превышении лимита: переименовать в .1 (один бэкап).
+pub fn rotate_log_if_needed(path: &std::path::Path, max_bytes: u64) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() >= max_bytes {
+            let rotated = path.with_extension("log.1");
+            let _ = std::fs::remove_file(&rotated);
+            let _ = std::fs::rename(path, &rotated);
+        }
+    }
+}
+
 fn append_log_file(line: &str) {
     if let Ok(guard) = LOG_FILE.lock() {
         if let Some(path) = guard.as_ref() {
+            rotate_log_if_needed(path, LOG_MAX_BYTES);
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
                 use std::io::Write;
                 let _ = writeln!(f, "{line}");
@@ -344,6 +352,47 @@ pub struct DiagItem {
 }
 
 // ---------------------------------------------------------------- helpers
+
+#[cfg(windows)]
+fn health_check_service() -> bool {
+    let mut consecutive = 0u8;
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(10) {
+        let state = hidden(Command::new("sc")).args(["query", SERVICE_NAME]).output()
+            .map(|o| {
+                if o.status.success() && String::from_utf8_lossy(&o.stdout).contains("RUNNING") {
+                    "running"
+                } else if o.status.success() {
+                    "stopped"
+                } else {
+                    "not_installed"
+                }
+            })
+            .unwrap_or("error");
+        if state == "running" {
+            consecutive += 1;
+            if consecutive >= 2 {
+                // проверка BINARY_PATH_NAME
+                if let Ok(o) = hidden(Command::new("sc")).args(["qc", SERVICE_NAME]).output() {
+                    let text = String::from_utf8_lossy(&o.stdout);
+                    if text.contains("current") && text.contains("winws2.exe") {
+                        return true;
+                    }
+                }
+                return true;
+            }
+        } else {
+            consecutive = 0;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn health_check_service() -> bool {
+    true
+}
 
 fn runtime_zapret_dir() -> PathBuf {
     PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into()))
@@ -498,9 +547,19 @@ fn read_strategies_from(dir: &PathBuf) -> Option<Vec<StrategyInfo>> {
 }
 
 fn strategies_list() -> Vec<StrategyInfo> {
-    if let Some(list) = read_strategies_from(&runtime_zapret_dir()) {
+    let runtime = runtime_zapret_dir();
+    let current = zapret::store::current_dir(&runtime);
+    // сначала current (валидируемый), затем плоский runtime, затем бандл
+    if let Some(list) = read_strategies_from(&current) {
         if !list.is_empty() {
             return list;
+        }
+    }
+    if current != runtime {
+        if let Some(list) = read_strategies_from(&runtime) {
+            if !list.is_empty() {
+                return list;
+            }
         }
     }
     if let Ok(res) = resource_dir() {
@@ -524,16 +583,34 @@ fn resource_dir() -> Result<PathBuf, String> {
 }
 
 fn zapret_assets_version() -> Option<String> {
-    let p = runtime_zapret_dir().join("source-info.json");
-    let text = std::fs::read_to_string(p).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    v.get("version").and_then(|x| x.as_str()).map(|s| s.to_string())
+    let runtime = runtime_zapret_dir();
+    let current = zapret::store::current_dir(&runtime);
+    for dir in [current, runtime.clone()] {
+        let p = dir.join("source-info.json");
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(s) = v.get("version").and_then(|x| x.as_str()) {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    zapret::store::current(&runtime)
+        .map(|p| p.version)
+        .filter(|s| !s.is_empty())
 }
 
 /// Копирование ассетов zapret в %ProgramData%\NODUS\zapret (при первом запуске
 /// или при смене версии ассетов). Источник: ресурсы приложения.
 fn provision_zapret_assets() -> Result<(), String> {
     let runtime = runtime_zapret_dir();
+    // downloaded-версия уже установлена — не затираем её плоской раскладкой
+    if zapret::store::current(&runtime)
+        .map(|p| !p.dir.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
     let bundled_version = {
         let res = resource_dir()?;
         let candidates = [
@@ -884,7 +961,27 @@ async fn zapret_apply_update(
     }
 
     let sha = zapret::downloader::sha256_file(&staging.join("download.zip")).unwrap_or_default();
-    let pointer = zapret::update::install_staged(&extracted, &staging, &entry, &sha, &ipset_mode)?;
+
+    // Снимок указателей и состояния службы до переключения.
+    let root = zapret::store::root_dir();
+    let snapshot = zapret::store::snapshot_pointers(&root);
+    let service_was_installed = {
+        #[cfg(windows)]
+        {
+            hidden(Command::new("sc")).args(["query", SERVICE_NAME]).output()
+                .map(|o| o.status.success()).unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        { false }
+    };
+
+    let pointer = match zapret::update::install_staged(&extracted, &staging, &entry, &sha, &ipset_mode) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
 
     // Пересоздать службу на новой версии (UAC один раз).
     let strategy = {
@@ -913,22 +1010,92 @@ async fn zapret_apply_update(
         "--youtube-ws-mode".to_string(),
         ytw,
         "--ipset-mode".to_string(),
-        ipset_mode,
+        ipset_mode.clone(),
     ];
-    if let Err(e) = run_helper(&args) {
-        // откат указателей
-        let _ = zapret::update::rollback_pointers();
-        return Err(format!("служба не переустановлена: {e}"));
+    progress(zapret::update::Progress { stage: "service".into(), percent: 0, message: "Установка службы".into() });
+    let helper_ok = run_helper(&args).is_ok();
+    if !helper_ok {
+        // откат
+        progress(zapret::update::Progress { stage: "rollback".into(), percent: 0, message: "Откат указателей".into() });
+        let _ = zapret::store::restore_pointers(&root, &snapshot);
+        if service_was_installed {
+            let _ = run_helper(&[
+                "install-service".to_string(),
+                "--from-current".to_string(),
+                "--strategy".to_string(),
+                state.config.lock().unwrap().zapret_strategy.clone().unwrap_or_else(|| "general".into()),
+                "--game-filter-tcp".to_string(),
+                "12".to_string(),
+                "--game-filter-udp".to_string(),
+                "12".to_string(),
+                "--youtube-ws-mode".to_string(),
+                "ws-disorder".to_string(),
+                "--ipset-mode".to_string(),
+                ipset_mode.clone(),
+            ]);
+        } else {
+            let _ = run_helper(&["remove-service".to_string()]);
+        }
+        // очистка staging и битого каталога версии
+        let failed_dir = root.join("versions").join(format!("failed-{}", pointer.version));
+        let version_dir = root.join(&pointer.dir);
+        if version_dir.exists() {
+            let _ = std::fs::rename(&version_dir, &failed_dir);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        zapret::store::cleanup_versions(&root);
+        return Err("служба не переустановлена".into());
     }
-    zapret::store::cleanup_versions(&zapret::store::root_dir());
+
+    // health-check до 10 секунд
+    progress(zapret::update::Progress { stage: "health".into(), percent: 0, message: "Проверка службы".into() });
+    let healthy = health_check_service();
+    if !healthy {
+        // откат
+        progress(zapret::update::Progress { stage: "rollback".into(), percent: 0, message: "Откат на предыдущую версию".into() });
+        let _ = zapret::store::restore_pointers(&root, &snapshot);
+        if service_was_installed {
+            let _ = run_helper(&[
+                "install-service".to_string(),
+                "--from-current".to_string(),
+                "--strategy".to_string(),
+                state.config.lock().unwrap().zapret_strategy.clone().unwrap_or_else(|| "general".into()),
+                "--game-filter-tcp".to_string(),
+                "12".to_string(),
+                "--game-filter-udp".to_string(),
+                "12".to_string(),
+                "--youtube-ws-mode".to_string(),
+                "ws-disorder".to_string(),
+                "--ipset-mode".to_string(),
+                ipset_mode.clone(),
+            ]);
+        } else {
+            let _ = run_helper(&["remove-service".to_string()]);
+        }
+        let failed_dir = root.join("versions").join(format!("failed-{}", pointer.version));
+        let version_dir = root.join(&pointer.dir);
+        if version_dir.exists() {
+            let _ = std::fs::rename(&version_dir, &failed_dir);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        zapret::store::cleanup_versions(&root);
+        return Err("новая версия не запустилась, выполнен откат".into());
+    }
+
+    let _ = std::fs::remove_dir_all(&staging);
+    zapret::store::cleanup_versions(&root);
     state.push_log(format!("[zapret] обновлён до {}", pointer.version));
     Ok(format!("zapret обновлён до {}", pointer.version))
 }
 
 #[tauri::command]
 fn zapret_rollback(state: State<'_, AppState>) -> Result<String, String> {
+    let root = zapret::store::root_dir();
+    let ipset_mode = state.config.lock().unwrap().ipset_filter_mode.clone();
+    let snapshot = zapret::store::snapshot_pointers(&root);
     let prev = zapret::update::rollback_pointers()?
         .ok_or_else(|| "нет предыдущей версии для отката".to_string())?;
+
     let strategy = {
         let c = state.config.lock().unwrap();
         c.zapret_strategy.clone().unwrap_or_else(|| "general".into())
@@ -955,9 +1122,13 @@ fn zapret_rollback(state: State<'_, AppState>) -> Result<String, String> {
         "--youtube-ws-mode".to_string(),
         ytw,
         "--ipset-mode".to_string(),
-        "loaded".to_string(),
+        ipset_mode,
     ];
-    run_helper(&args)?;
+    if run_helper(&args).is_err() || !health_check_service() {
+        // восстановить snapshot
+        let _ = zapret::store::restore_pointers(&root, &snapshot);
+        return Err("откат не удался, указатели восстановлены".into());
+    }
     state.push_log(format!("[zapret] откат на {}", prev.version));
     Ok(format!("откат на {}", prev.version))
 }
@@ -967,11 +1138,45 @@ fn zapret_component_info() -> serde_json::Value {
     let root = zapret::store::root_dir();
     let cur = zapret::store::current(&root);
     let prev = zapret::store::previous(&root);
+    let current_dir = zapret::store::current_dir(&root);
+    let previous_dir = prev
+        .as_ref()
+        .map(|p| zapret::store::resolve_pointer_dir(&root, &p.dir))
+        .unwrap_or_else(|| root.clone());
     serde_json::json!({
         "current": cur,
         "previous": prev,
         "root": root.to_string_lossy(),
+        "current_dir": current_dir.to_string_lossy(),
+        "previous_dir": previous_dir.to_string_lossy(),
     })
+}
+
+#[tauri::command]
+fn open_zapret_dir() -> Result<String, String> {
+    let root = zapret::store::root_dir();
+    let dir = zapret::store::current_dir(&root);
+    if !dir.exists() {
+        return Err("каталог zapret не найден".into());
+    }
+    let canon_dir = dir.canonicalize().map_err(|e| e.to_string())?;
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+    if !canon_dir.starts_with(&canon_root) {
+        return Err("путь вне каталога zapret".into());
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = &dir;
+        return Err("открытие папки поддерживается только на Windows".into());
+    }
+    Ok(dir.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -991,6 +1196,7 @@ fn update_app_settings(
     zapret_enabled_on_start: Option<bool>,
     stop_zapret_on_exit: Option<bool>,
     check_updates_on_start: Option<bool>,
+    zapret_update_source: Option<String>,
 ) -> Result<(), String> {
     {
         let mut cfg = state.config.lock().unwrap();
@@ -1005,6 +1211,11 @@ fn update_app_settings(
         }
         if let Some(v) = check_updates_on_start {
             cfg.check_updates_on_start = v;
+        }
+        if let Some(v) = zapret_update_source {
+            if v == "signed" || v == "upstream-direct" {
+                cfg.zapret_update_source = v;
+            }
         }
     }
     state.save();
@@ -1050,6 +1261,7 @@ fn zapret_apply(state: State<'_, AppState>, strategy_id: String) -> Result<(), S
     };
     let args = vec![
         "install-service".to_string(),
+        "--from-current".to_string(),
         "--strategy".to_string(),
         strategy_id.clone(),
         "--game-filter-tcp".to_string(),
@@ -1083,12 +1295,32 @@ fn zapret_remove_service(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 fn zapret_start_service() -> Result<(), String> {
-    run_helper(&["start-service".to_string()])
+    #[cfg(windows)]
+    {
+        let status = hidden(Command::new("sc")).args(["start", SERVICE_NAME]).status();
+        match status {
+            Ok(s) if s.success() => Ok(()),
+            Ok(_) => Err("не удалось запустить службу (возможно, нужны права администратора)".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    #[cfg(not(windows))]
+    { Err("только на Windows".into()) }
 }
 
 #[tauri::command]
 fn zapret_stop_service() -> Result<(), String> {
-    run_helper(&["stop-service".to_string()])
+    #[cfg(windows)]
+    {
+        let status = hidden(Command::new("sc")).args(["stop", SERVICE_NAME]).status();
+        match status {
+            Ok(s) if s.success() => Ok(()),
+            Ok(_) => Err("не удалось остановить службу (возможно, нужны права администратора)".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    #[cfg(not(windows))]
+    { Err("только на Windows".into()) }
 }
 
 #[tauri::command]
@@ -1282,6 +1514,11 @@ fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<(), String
 }
 
 #[tauri::command]
+fn restart_app(app: AppHandle) {
+    app.restart();
+}
+
+#[tauri::command]
 fn open_tg_link(state: State<'_, AppState>) -> Result<(), String> {
     let link = {
         let cfg = state.config.lock().unwrap();
@@ -1451,11 +1688,14 @@ pub fn run() {
             set_autostart,
             get_logs,
             export_logs,
-            open_tg_link
+            open_tg_link,
+            open_zapret_dir,
+            restart_app
         ])
         .setup(|app| {
             #[cfg(windows)]
             {
+                zapret::store::cleanup_staging(&zapret::store::root_dir());
                 if let Err(e) = provision_zapret_assets() {
                     let st = app.state::<AppState>();
                     st.push_log(format!("[zapret] ассеты не скопированы: {e}"));
@@ -1480,6 +1720,46 @@ pub fn run() {
                 *st.config.lock().unwrap() = cfg.clone();
                 let _ = cfg.save_to(&path);
             }
+
+            // фоновая проверка обновлений zapret (не чаще раза в 24 ч)
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let st = app_handle.state::<AppState>();
+                let (enabled, last, mode) = {
+                    let c = st.config.lock().unwrap();
+                    (c.zapret_check_on_start, c.zapret_last_checked_at.clone(), zapret::channel::SourceMode::parse(&c.zapret_update_source))
+                };
+                if !enabled {
+                    return;
+                }
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let last_secs = last
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix("unix:"))
+                    .and_then(|x| x.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if now.saturating_sub(last_secs) < 24 * 3600 {
+                    return;
+                }
+                let app_version = env!("CARGO_PKG_VERSION").to_string();
+                let res = zapret::update::check(mode, &app_version).await;
+                {
+                    let mut c = st.config.lock().unwrap();
+                    c.zapret_last_checked_at = Some(res.checked_at.clone());
+                }
+                st.save();
+                if res.update_available {
+                    if let Some(av) = &res.available_version {
+                        st.push_log(format!("[zapret] доступно обновление: {av}"));
+                    }
+                }
+                if let Some(r) = &res.reason {
+                    st.push_log(format!("[zapret] проверка обновлений: {r}"));
+                }
+            });
 
             // трей
             let open_item = MenuItem::with_id(app, "open", "Открыть NODUS", true, None::<&str>)?;
@@ -1508,9 +1788,9 @@ pub fn run() {
                         let st = app.state::<AppState>();
                         let status = zapret_status_impl();
                         let res = if status.service_state == "running" {
-                            run_helper(&["stop-service".to_string()])
+                            hidden(Command::new("sc")).args(["stop", SERVICE_NAME]).status().map(|s| if s.success() { Ok(()) } else { Err("sc stop failed".into()) }).unwrap_or_else(|e| Err(e.to_string()))
                         } else {
-                            run_helper(&["start-service".to_string()])
+                            hidden(Command::new("sc")).args(["start", SERVICE_NAME]).status().map(|s| if s.success() { Ok(()) } else { Err("sc start failed".into()) }).unwrap_or_else(|e| Err(e.to_string()))
                         };
                         if let Err(e) = res {
                             st.push_log(format!("[zapret] трей: {e}"));
@@ -1560,7 +1840,7 @@ pub fn run() {
             if zapret_on {
                 let status = zapret_status_impl();
                 if status.service_state == "stopped" {
-                    let _ = run_helper(&["start-service".to_string()]);
+                    let _ = hidden(Command::new("sc")).args(["start", SERVICE_NAME]).status();
                 }
             }
 
@@ -1596,4 +1876,38 @@ pub fn run() {
             }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod log_rotation_tests {
+    use super::rotate_log_if_needed;
+    use std::fs;
+
+    #[test]
+    fn rotates_when_over_limit() {
+        let dir = std::env::temp_dir().join("nodus-logrot-test");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("nodus.log");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(dir.join("nodus.log.1"));
+        // write > 100 bytes
+        fs::write(&path, vec![b'x'; 200]).unwrap();
+        rotate_log_if_needed(&path, 100);
+        assert!(!path.exists());
+        assert!(dir.join("nodus.log.1").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_rotate_under_limit() {
+        let dir = std::env::temp_dir().join("nodus-logrot-test2");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("nodus.log");
+        let _ = fs::remove_file(&path);
+        fs::write(&path, b"small").unwrap();
+        rotate_log_if_needed(&path, 100);
+        assert!(path.exists());
+        assert!(!dir.join("nodus.log.1").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

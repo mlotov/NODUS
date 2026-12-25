@@ -113,11 +113,31 @@ fn current_version_dir(runtime: &Path) -> PathBuf {
         Some(d) => d,
         None => return runtime.to_path_buf(),
     };
-    // guard: только относительный путь внутри runtime_dir, без `..`
-    if dir.contains("..") || dir.starts_with('/') || dir.starts_with('\\') || dir.contains(':') {
+    if dir.trim().is_empty() {
         return runtime.to_path_buf();
     }
-    let candidate = runtime.join(dir);
+    let p = Path::new(dir);
+    if p.is_absolute() {
+        return runtime.to_path_buf();
+    }
+    for comp in p.components() {
+        match comp {
+            std::path::Component::ParentDir => return runtime.to_path_buf(),
+            std::path::Component::RootDir => return runtime.to_path_buf(),
+            std::path::Component::Prefix(_) => return runtime.to_path_buf(),
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(s) => {
+                let s = s.to_string_lossy();
+                if s.is_empty() || s.contains(':') {
+                    return runtime.to_path_buf();
+                }
+            }
+        }
+    }
+    let candidate = runtime.join(p);
+    if !candidate.starts_with(runtime) {
+        return runtime.to_path_buf();
+    }
     if candidate.join("bin").join("winws2.exe").exists() {
         candidate
     } else {
@@ -254,7 +274,20 @@ fn install_service(
     // Останавливаем и удаляем прежнюю службу.
     let _ = run_quiet(Command::new("sc").args(["stop", SERVICE_NAME]));
     let _ = run_quiet(Command::new("sc").args(["delete", SERVICE_NAME]));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    // Дожидаемся исчезновения службы (до 5 с), чтобы sc create не падал
+    // с «service already exists».
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let gone = Command::new("sc")
+            .args(["query", SERVICE_NAME])
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true);
+        if gone {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 
     // binPath: "C:\...\bin\winws2.exe" --chdir <args>
     // ВАЖНО: winws2 принимает `--chdir[=path]` — путь только через `=`, а без
@@ -335,7 +368,8 @@ fn main() {
                 std::process::exit(2);
             }
             let runtime = runtime_dir();
-            match apply_ipset_mode(&runtime, &mode) {
+            let target = current_version_dir(&runtime);
+            match apply_ipset_mode(&target, &mode) {
                 Ok(()) => std::process::exit(0),
                 Err(e) => {
                     eprintln!("{e}");
@@ -389,13 +423,10 @@ fn main() {
             }
 
             let runtime = runtime_dir();
-            // --from-current: версионный каталог берётся из current.json
-            // (доверенный путь), а не из аргументов UI.
-            let target = if has_flag("--from-current") {
-                current_version_dir(&runtime)
-            } else {
-                runtime.clone()
-            };
+            // install-service по умолчанию работает от current-каталога.
+            // --from-current оставлен принимаемым флагом для совместимости (no-op).
+            let _ = has_flag("--from-current");
+            let target = current_version_dir(&runtime);
             let code = install_service(
                 &target,
                 &strategy,

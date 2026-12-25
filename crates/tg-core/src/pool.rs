@@ -245,16 +245,26 @@ impl Default for Balancer {
 
 impl Balancer {
     pub fn new() -> Self {
+        Self::with_domains(&[])
+    }
+
+    /// Создать балансировщик с пользовательским пулом доменов.
+    /// Пустой список → дефолтный пул. Нормализация через normalize_domain_pool.
+    pub fn with_domains(domains: &[String]) -> Self {
+        let normalized = crate::cf_domains::normalize_domain_pool(domains);
+        let pool = if normalized.is_empty() {
+            crate::cf_domains::CFPROXY_DEFAULT_DOMAINS
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        } else {
+            normalized
+        };
         let b = Self {
             domains: Mutex::new(Vec::new()),
             dc_to_domain: Mutex::new(HashMap::new()),
         };
-        b.update_domains_list(
-            crate::cf_domains::CFPROXY_DEFAULT_DOMAINS
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-        );
+        b.update_domains_list(pool);
         b
     }
 
@@ -305,5 +315,27 @@ impl Balancer {
 
     pub fn domains(&self) -> Vec<String> {
         self.domains.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+mod balancer_tests {
+    use super::Balancer;
+
+    #[test]
+    fn with_user_domains() {
+        let b = Balancer::with_domains(&["a.example.com".into(), "b.example.com".into()]);
+        let mut d = b.domains();
+        d.sort();
+        assert_eq!(d, vec!["a.example.com", "b.example.com"]);
+    }
+
+    #[test]
+    fn empty_falls_back_to_default() {
+        let b = Balancer::with_domains(&[]);
+        assert!(!b.domains().is_empty());
+        // default pool is non-empty
+        let def = Balancer::new();
+        assert_eq!(b.domains().len(), def.domains().len());
     }
 }

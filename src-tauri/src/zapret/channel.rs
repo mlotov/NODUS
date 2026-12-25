@@ -103,9 +103,12 @@ pub async fn fetch_manifest() -> Result<Manifest, String> {
 
     let pubkey = manifest_pubkey();
     if pubkey.is_empty() {
-        // dev-сборка: без ключа подпись не проверяем, но предупреждаем.
-        eprintln!("[zapret-update] WARN: NODUS_ZAPRET_PUBKEY не задан — подпись манифеста не проверяется");
-    } else if !super::manifest::verify_signature(&bytes, &sig_b64, &pubkey) {
+        return Err("подпись манифеста не настроена в этой сборке (NODUS_ZAPRET_PUBKEY пуст)".into());
+    }
+    if sig_b64.trim().is_empty() {
+        return Err("файл подписи манифеста (.sig) отсутствует".into());
+    }
+    if !super::manifest::verify_signature(&bytes, &sig_b64, &pubkey) {
         return Err("подпись манифеста недействительна".into());
     }
 

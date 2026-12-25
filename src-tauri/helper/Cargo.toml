@@ -2,6 +2,7 @@
 name = "nodus-admin-helper"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
 license = "MIT"
 description = "NODUS elevated helper: install/remove NodusZapret service (allowlist only)"
 publish = false

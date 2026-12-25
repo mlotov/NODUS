@@ -60,7 +60,7 @@
 ### Требования
 
 - Node.js 20+
-- Rust (stable, тулчейн `x86_64-pc-windows-msvc`)
+- Rust 1.88+ (stable, тулчейн `x86_64-pc-windows-msvc`; lockfile использует icu 2.4)
 - MSVC Build Tools (`link.exe`)
 - WebView2 Runtime (встроен в Windows 11)
 

@@ -127,6 +127,19 @@ pub fn ensure_inside(root: &Path, candidate: &Path) -> Result<PathBuf, String> {
 
 /// Нормализовать относительный путь без обращения к ФС (для новых файлов).
 pub fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    // проверка до разбора Path: отклоняем drive-паттерны и '..' на любой ОС
+    let norm = rel.replace('\\', "/");
+    if norm.contains(':') {
+        return Err(format!("недопустимый компонент пути: {rel}"));
+    }
+    for seg in norm.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            // пустые/текущие сегменты допустимы только как часть пути; '..' — нет
+            if seg == ".." {
+                return Err(format!("недопустимый компонент пути: {rel}"));
+            }
+        }
+    }
     let p = Path::new(rel);
     for c in p.components() {
         match c {

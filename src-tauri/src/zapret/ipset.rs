@@ -52,9 +52,7 @@ pub async fn update_ipset() -> Result<usize, String> {
     let count = validate_ipset(&text)?;
 
     let root = store::root_dir();
-    let dir = store::current(&root)
-        .map(|p| p.version_dir(&root))
-        .unwrap_or_else(|| root.clone());
+    let dir = store::current_dir(&root);
     let lists = dir.join("lists");
     let list_file = lists.join("ipset-all.txt");
     let backup = lists.join("ipset-all.txt.backup");
