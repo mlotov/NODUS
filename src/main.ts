@@ -65,6 +65,8 @@ app.innerHTML = `
         </select>
       </label>
       <button id="zapret-apply">Применить стратегию</button>
+      <button id="diag-run">Диагностика</button>
+      <ul id="diag-list" class="diag"></ul>
     </section>
 
     <section data-view="telegram" hidden>
@@ -173,6 +175,16 @@ document.querySelector("#zapret-apply")?.addEventListener("click", async () => {
   const select = document.querySelector<HTMLSelectElement>("#strategy-select")!;
   try {
     await api.zapretApply(select.value);
+    setStatus("стратегия применена");
+  } catch (e) {
+    setStatus(String(e));
+  }
+});
+document.querySelector("#diag-run")?.addEventListener("click", async () => {
+  try {
+    const items = await api.getDiagnostics();
+    const ul = document.querySelector<HTMLElement>("#diag-list")!;
+    ul.innerHTML = items.map((i) => `<li class="${i.ok ? "ok" : "bad"}">${i.name}: ${i.detail}</li>`).join("");
   } catch (e) {
     setStatus(String(e));
   }

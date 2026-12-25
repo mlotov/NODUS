@@ -393,6 +393,51 @@ fn zapret_apply(_state: State<'_, AppState>, strategy_id: String) -> Result<(), 
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DiagItem {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[tauri::command]
+fn get_diagnostics() -> Vec<DiagItem> {
+    diag_impl()
+}
+
+#[cfg(windows)]
+fn diag_impl() -> Vec<DiagItem> {
+    let mut out = Vec::new();
+    // BFE
+    let bfe = std::process::Command::new("sc").args(["query", "BFE"]).output();
+    let bfe_ok = bfe.as_ref().map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("RUNNING")).unwrap_or(false);
+    out.push(DiagItem { name: "BFE (Base Filtering Engine)".into(), ok: bfe_ok, detail: if bfe_ok { "запущен".into() } else { "не запущен или недоступен".into() } });
+
+    // TCP timestamps
+    let ts = std::process::Command::new("netsh").args(["interface", "tcp", "show", "global"]).output();
+    let ts_ok = ts.as_ref().map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("timestamps") && String::from_utf8_lossy(&o.stdout).to_lowercase().contains("enabled")).unwrap_or(false);
+    out.push(DiagItem { name: "TCP timestamps".into(), ok: ts_ok, detail: if ts_ok { "включены".into() } else { "выключены (нужны для zapret)".into() } });
+
+    // conflicting processes
+    let tasklist = std::process::Command::new("tasklist").output().map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase()).unwrap_or_default();
+    for (name, label) in [("adguardsvc.exe", "AdGuard"), ("smartbyte", "SmartByte"), ("kns", "Killer")] {
+        let present = tasklist.contains(name);
+        out.push(DiagItem { name: label.into(), ok: !present, detail: if present { "обнаружен — может мешать".into() } else { "не обнаружен".into() } });
+    }
+
+    // cyrillic in path
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    let cyr = exe.chars().any(|c| (c as u32) >= 0x0400 && (c as u32) <= 0x04FF);
+    out.push(DiagItem { name: "Кириллица в пути".into(), ok: !cyr, detail: if cyr { "путь содержит кириллицу — возможны проблемы".into() } else { "нет".into() } });
+
+    out
+}
+
+#[cfg(not(windows))]
+fn diag_impl() -> Vec<DiagItem> {
+    vec![DiagItem { name: "Диагностика".into(), ok: false, detail: "доступна только на Windows".into() }]
+}
+
 #[tauri::command]
 fn get_logs(state: State<'_, AppState>) -> Vec<String> {
     state.logs.lock().unwrap().iter().cloned().collect()
@@ -433,6 +478,7 @@ pub fn run() {
             tg_set_enabled,
             zapret_status,
             zapret_apply,
+            get_diagnostics,
             get_logs
         ])
         .setup(|app| {

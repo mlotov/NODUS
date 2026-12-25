@@ -17,6 +17,12 @@ export interface ZapretStatus {
   detail: string;
 }
 
+export interface DiagItem {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
 export interface ProxyConfigView {
   host: string;
   port: number;
@@ -58,5 +64,6 @@ export const api = {
   zapretStatus: () => invoke<ZapretStatus>("zapret_status"),
   zapretApply: (strategyId: string) =>
     invoke<void>("zapret_apply", { strategyId }),
+  getDiagnostics: () => invoke<DiagItem[]>("get_diagnostics"),
   getLogs: () => invoke<string[]>("get_logs"),
 };
