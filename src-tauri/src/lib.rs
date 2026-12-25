@@ -381,8 +381,41 @@ fn zapret_apply(state: State<'_, AppState>, strategy_id: String) -> Result<(), S
     if strategy_id.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ' || c == '(' || c == ')')) {
         return Err(format!("Недопустимый id стратегии: {strategy_id}"));
     }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS: запуск через osascript с привилегиями администратора.
+        let home = std::env::var("HOME").unwrap_or_default();
+        let runtime = std::path::PathBuf::from(&home)
+            .join("Library")
+            .join("Application Support")
+            .join("NODUS")
+            .join("zapret");
+        let utunws = runtime.join("utunws");
+        if !utunws.exists() {
+            return Err(format!(
+                "utunws не найден в {} (нужна установка ассетов)",
+                runtime.display()
+            ));
+        }
+        let script = format!(
+            "do shell script \"{} --strategy '{}' >/tmp/nodus-zapret.log 2>&1 &\" with administrator privileges",
+            utunws.display(),
+            strategy_id.replace('"', "\\\"")
+        );
+        let out = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            let mut cfg = state.config.lock().unwrap();
+            cfg.zapret_strategy = Some(strategy_id.clone());
+            return Ok(());
+        }
+        return Err(String::from_utf8_lossy(&out.stderr).to_string());
+    }
+    #[cfg(not(target_os = "macos"))]
     if current_os() != "windows" {
-        return Err("zapret поддерживается только на Windows".into());
+        return Err("zapret поддерживается только на Windows/macOS".into());
     }
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|x| x.to_path_buf())).unwrap_or_default();
     let mut helper = exe_dir.join("nodus-admin-helper.exe");
@@ -588,6 +621,49 @@ fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<(), String
     }
 }
 
+#[cfg(target_os = "macos")]
+fn provision_zapret_assets_macos() -> Result<(), String> {
+    let home = std::env::var("HOME").map_err(|e| e.to_string())?;
+    let runtime = std::path::PathBuf::from(&home)
+        .join("Library")
+        .join("Application Support")
+        .join("NODUS")
+        .join("zapret");
+    if runtime.join("utunws").exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&runtime).map_err(|e| e.to_string())?;
+    // источник: рядом с exe (prod) или dev-путь
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|x| x.to_path_buf())).unwrap_or_default();
+    let mut src = exe_dir.join("../Resources/zapret");
+    if !src.join("utunws").exists() {
+        let dev = exe_dir.join("../../resources/zapret-macos");
+        if dev.join("utunws").exists() {
+            src = dev;
+        }
+    }
+    if !src.join("utunws").exists() {
+        return Err("источник ассетов (utunws) не найден".into());
+    }
+    // рекурсивное копирование
+    fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+        std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let ft = entry.file_type().map_err(|e| e.to_string())?;
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            if ft.is_dir() {
+                copy_dir(&from, &to)?;
+            } else {
+                std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+    copy_dir(&src, &runtime)
+}
+
 pub fn run() {
     #[cfg(windows)]
     {
@@ -629,6 +705,10 @@ pub fn run() {
             #[cfg(windows)]
             {
                 let _ = provision_zapret_assets();
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = provision_zapret_assets_macos();
             }
             // --- конфиг: загрузка из app_config_dir/config.json ---
             if let Ok(dir) = app.path().app_config_dir() {
