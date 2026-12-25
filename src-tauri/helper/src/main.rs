@@ -49,17 +49,27 @@ fn find_strategy(runtime: &Path, id: &str) -> Option<String> {
     None
 }
 
-fn substitute(template: &str) -> String {
-    // Дефолты из service.bat апстрима (Game Filter выкл, YouTube WS ws-disorder).
-    let game_tcp = "12";
-    let game_udp = "12";
-    let yt_opts = r#"--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"..\lua\wssize-retry.lua""#;
-    let yt_profile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --lua-desync=wssize_first_retry --lua-desync=wssize_fixer:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero --new";
+fn substitute(template: &str, game_tcp: &str, game_udp: &str, ytw_mode: &str) -> String {
+    let (yt_opts, yt_profile) = match ytw_mode {
+        "disabled" => (String::new(), String::new()),
+        "ws-fake" => (
+            "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"..\\lua\\wssize-retry.lua\"".to_string(),
+            "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --lua-desync=wssize_first_retry --lua-desync=wssize_fixer:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero --new".to_string(),
+        ),
+        "ws-disorder2" => (
+            "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"..\\lua\\wssize-retry.lua\"".to_string(),
+            "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --lua-desync=wssize_first_retry --lua-desync=wssize_fixer:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero --new".to_string(),
+        ),
+        _ => (
+            "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"..\\lua\\wssize-retry.lua\"".to_string(),
+            "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --lua-desync=wssize_first_retry --lua-desync=wssize_fixer:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero --new".to_string(),
+        ),
+    };
     template
         .replace("{GameFilterTCP}", game_tcp)
         .replace("{GameFilterUDP}", game_udp)
-        .replace("{YoutubeWSOptions}", yt_opts)
-        .replace("{YoutubeWSProfile}", yt_profile)
+        .replace("{YoutubeWSOptions}", &yt_opts)
+        .replace("{YoutubeWSProfile}", &yt_profile)
 }
 
 fn main() {
@@ -94,6 +104,9 @@ fn main() {
                 eprintln!("invalid strategy id: {strategy}");
                 std::process::exit(2);
             }
+            let game_tcp = args.windows(2).find(|w| w[0] == "--game-filter-tcp").map(|w| w[1].as_str()).unwrap_or("12");
+            let game_udp = args.windows(2).find(|w| w[0] == "--game-filter-udp").map(|w| w[1].as_str()).unwrap_or("12");
+            let ytw_mode = args.windows(2).find(|w| w[0] == "--youtube-ws-mode").map(|w| w[1].as_str()).unwrap_or("ws-disorder");
 
             let runtime = runtime_dir();
             let bin = runtime.join("bin").join("winws2.exe");
@@ -104,7 +117,7 @@ fn main() {
                     std::process::exit(4);
                 }
             };
-            let args_str = substitute(&template);
+            let args_str = substitute(&template, game_tcp, game_udp, ytw_mode);
 
             // stop/delete existing
             let _ = run(Command::new("sc").args(["stop", SERVICE_NAME]));

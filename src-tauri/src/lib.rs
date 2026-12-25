@@ -35,6 +35,10 @@ pub struct AppConfig {
     /// Последняя применённая стратегия zapret.
     #[serde(default)]
     pub zapret_strategy: Option<String>,
+    #[serde(default = "default_game_filter")]
+    pub game_filter_mode: String,
+    #[serde(default = "default_youtube_ws")]
+    pub youtube_ws_mode: String,
     /// Настройки TG-ядра (порт, секрет, DC-редиректы, флаги CF и т.д.)
     pub tg: ProxyConfigView,
     pub tg_enabled_on_start: bool,
@@ -65,6 +69,13 @@ impl Default for ProxyConfigView {
     }
 }
 
+fn default_game_filter() -> String {
+    "disabled".into()
+}
+fn default_youtube_ws() -> String {
+    "ws-disorder".into()
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -74,6 +85,8 @@ impl Default for AppConfig {
             tg_enabled_on_start: true,
             zapret_enabled_on_start: true,
             zapret_strategy: None,
+            game_filter_mode: default_game_filter(),
+            youtube_ws_mode: default_youtube_ws(),
             stop_zapret_on_exit: false,
             check_updates_on_start: true,
             autostart: false,
@@ -381,10 +394,19 @@ fn zapret_apply(state: State<'_, AppState>, strategy_id: String) -> Result<(), S
         return Err(format!("nodus-admin-helper.exe не найден (искали {})", helper.display()));
     }
     let verb = "RunAs";
+    let (gf_mode, ytw_mode) = {
+        let c = state.config.lock().unwrap();
+        (c.game_filter_mode.clone(), c.youtube_ws_mode.clone())
+    };
+    let gf_tcp = if gf_mode == "disabled" || gf_mode == "udp-only" { "12".to_string() } else { "1024-65535".to_string() };
+    let gf_udp = if gf_mode == "disabled" || gf_mode == "tcp-only" { "12".to_string() } else { "1024-65535".to_string() };
     let ps = format!(
-        "Start-Process -FilePath '{}' -ArgumentList 'install-service','--strategy','{}' -Verb {} -Wait -PassThru | Select-Object -ExpandProperty ExitCode",
+        "Start-Process -FilePath '{}' -ArgumentList 'install-service','--strategy','{}','--game-filter-tcp','{}','--game-filter-udp','{}','--youtube-ws-mode','{}' -Verb {} -Wait -PassThru | Select-Object -ExpandProperty ExitCode",
         helper.display(),
         strategy_id.replace('\'', "'\'"),
+        gf_tcp,
+        gf_udp,
+        ytw_mode,
         verb
     );
     let out = std::process::Command::new("powershell")
