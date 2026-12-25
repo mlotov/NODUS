@@ -769,6 +769,29 @@ pub fn run() {
                 let _ = window.destroy();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running NODUS");
+        .build(tauri::generate_context!())
+        .expect("error while building NODUS")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<AppState>();
+                let stop = state.config.lock().unwrap().stop_zapret_on_exit;
+                if stop {
+                    #[cfg(windows)]
+                    {
+                        let _ = std::process::Command::new("sc").args(["stop", "NodusZapret"]).status();
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = std::process::Command::new("launchctl")
+                            .args(["stop", "app.nodus.zapret"])
+                            .status();
+                    }
+                }
+                let mut h = state.tg_handle.lock().unwrap();
+                if let Some(handle) = h.take() {
+                    let mut hh = handle;
+                    tg_core::server::stop_handle(&mut hh);
+                }
+            }
+        });
 }
