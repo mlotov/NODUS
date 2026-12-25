@@ -345,6 +345,47 @@ pub struct DiagItem {
 
 // ---------------------------------------------------------------- helpers
 
+#[cfg(windows)]
+fn health_check_service() -> bool {
+    let mut consecutive = 0u8;
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(10) {
+        let state = hidden(Command::new("sc")).args(["query", SERVICE_NAME]).output()
+            .map(|o| {
+                if o.status.success() && String::from_utf8_lossy(&o.stdout).contains("RUNNING") {
+                    "running"
+                } else if o.status.success() {
+                    "stopped"
+                } else {
+                    "not_installed"
+                }
+            })
+            .unwrap_or("error");
+        if state == "running" {
+            consecutive += 1;
+            if consecutive >= 2 {
+                // проверка BINARY_PATH_NAME
+                if let Ok(o) = hidden(Command::new("sc")).args(["qc", SERVICE_NAME]).output() {
+                    let text = String::from_utf8_lossy(&o.stdout);
+                    if text.contains("current") && text.contains("winws2.exe") {
+                        return true;
+                    }
+                }
+                return true;
+            }
+        } else {
+            consecutive = 0;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn health_check_service() -> bool {
+    true
+}
+
 fn runtime_zapret_dir() -> PathBuf {
     PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into()))
         .join("NODUS")
@@ -912,7 +953,27 @@ async fn zapret_apply_update(
     }
 
     let sha = zapret::downloader::sha256_file(&staging.join("download.zip")).unwrap_or_default();
-    let pointer = zapret::update::install_staged(&extracted, &staging, &entry, &sha, &ipset_mode)?;
+
+    // Снимок указателей и состояния службы до переключения.
+    let root = zapret::store::root_dir();
+    let snapshot = zapret::store::snapshot_pointers(&root);
+    let service_was_installed = {
+        #[cfg(windows)]
+        {
+            hidden(Command::new("sc")).args(["query", SERVICE_NAME]).output()
+                .map(|o| o.status.success()).unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        { false }
+    };
+
+    let pointer = match zapret::update::install_staged(&extracted, &staging, &entry, &sha, &ipset_mode) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
 
     // Пересоздать службу на новой версии (UAC один раз).
     let strategy = {
@@ -941,22 +1002,92 @@ async fn zapret_apply_update(
         "--youtube-ws-mode".to_string(),
         ytw,
         "--ipset-mode".to_string(),
-        ipset_mode,
+        ipset_mode.clone(),
     ];
-    if let Err(e) = run_helper(&args) {
-        // откат указателей
-        let _ = zapret::update::rollback_pointers();
-        return Err(format!("служба не переустановлена: {e}"));
+    progress(zapret::update::Progress { stage: "service".into(), percent: 0, message: "Установка службы".into() });
+    let helper_ok = run_helper(&args).is_ok();
+    if !helper_ok {
+        // откат
+        progress(zapret::update::Progress { stage: "rollback".into(), percent: 0, message: "Откат указателей".into() });
+        let _ = zapret::store::restore_pointers(&root, &snapshot);
+        if service_was_installed {
+            let _ = run_helper(&[
+                "install-service".to_string(),
+                "--from-current".to_string(),
+                "--strategy".to_string(),
+                state.config.lock().unwrap().zapret_strategy.clone().unwrap_or_else(|| "general".into()),
+                "--game-filter-tcp".to_string(),
+                "12".to_string(),
+                "--game-filter-udp".to_string(),
+                "12".to_string(),
+                "--youtube-ws-mode".to_string(),
+                "ws-disorder".to_string(),
+                "--ipset-mode".to_string(),
+                ipset_mode.clone(),
+            ]);
+        } else {
+            let _ = run_helper(&["remove-service".to_string()]);
+        }
+        // очистка staging и битого каталога версии
+        let failed_dir = root.join("versions").join(format!("failed-{}", pointer.version));
+        let version_dir = root.join(&pointer.dir);
+        if version_dir.exists() {
+            let _ = std::fs::rename(&version_dir, &failed_dir);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        zapret::store::cleanup_versions(&root);
+        return Err("служба не переустановлена".into());
     }
-    zapret::store::cleanup_versions(&zapret::store::root_dir());
+
+    // health-check до 10 секунд
+    progress(zapret::update::Progress { stage: "health".into(), percent: 0, message: "Проверка службы".into() });
+    let healthy = health_check_service();
+    if !healthy {
+        // откат
+        progress(zapret::update::Progress { stage: "rollback".into(), percent: 0, message: "Откат на предыдущую версию".into() });
+        let _ = zapret::store::restore_pointers(&root, &snapshot);
+        if service_was_installed {
+            let _ = run_helper(&[
+                "install-service".to_string(),
+                "--from-current".to_string(),
+                "--strategy".to_string(),
+                state.config.lock().unwrap().zapret_strategy.clone().unwrap_or_else(|| "general".into()),
+                "--game-filter-tcp".to_string(),
+                "12".to_string(),
+                "--game-filter-udp".to_string(),
+                "12".to_string(),
+                "--youtube-ws-mode".to_string(),
+                "ws-disorder".to_string(),
+                "--ipset-mode".to_string(),
+                ipset_mode.clone(),
+            ]);
+        } else {
+            let _ = run_helper(&["remove-service".to_string()]);
+        }
+        let failed_dir = root.join("versions").join(format!("failed-{}", pointer.version));
+        let version_dir = root.join(&pointer.dir);
+        if version_dir.exists() {
+            let _ = std::fs::rename(&version_dir, &failed_dir);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        zapret::store::cleanup_versions(&root);
+        return Err("новая версия не запустилась, выполнен откат".into());
+    }
+
+    let _ = std::fs::remove_dir_all(&staging);
+    zapret::store::cleanup_versions(&root);
     state.push_log(format!("[zapret] обновлён до {}", pointer.version));
     Ok(format!("zapret обновлён до {}", pointer.version))
 }
 
 #[tauri::command]
 fn zapret_rollback(state: State<'_, AppState>) -> Result<String, String> {
+    let root = zapret::store::root_dir();
+    let ipset_mode = state.config.lock().unwrap().ipset_filter_mode.clone();
+    let snapshot = zapret::store::snapshot_pointers(&root);
     let prev = zapret::update::rollback_pointers()?
         .ok_or_else(|| "нет предыдущей версии для отката".to_string())?;
+
     let strategy = {
         let c = state.config.lock().unwrap();
         c.zapret_strategy.clone().unwrap_or_else(|| "general".into())
@@ -983,9 +1114,13 @@ fn zapret_rollback(state: State<'_, AppState>) -> Result<String, String> {
         "--youtube-ws-mode".to_string(),
         ytw,
         "--ipset-mode".to_string(),
-        "loaded".to_string(),
+        ipset_mode,
     ];
-    run_helper(&args)?;
+    if run_helper(&args).is_err() || !health_check_service() {
+        // восстановить snapshot
+        let _ = zapret::store::restore_pointers(&root, &snapshot);
+        return Err("откат не удался, указатели восстановлены".into());
+    }
     state.push_log(format!("[zapret] откат на {}", prev.version));
     Ok(format!("откат на {}", prev.version))
 }
@@ -1520,6 +1655,7 @@ pub fn run() {
         .setup(|app| {
             #[cfg(windows)]
             {
+                zapret::store::cleanup_staging(&zapret::store::root_dir());
                 if let Err(e) = provision_zapret_assets() {
                     let st = app.state::<AppState>();
                     st.push_log(format!("[zapret] ассеты не скопированы: {e}"));

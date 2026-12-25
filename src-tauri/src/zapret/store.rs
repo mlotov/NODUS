@@ -129,7 +129,7 @@ pub fn migrate_user_lists(root: &Path, old_dir: &Path, new_dir: &Path) -> Result
     Ok(())
 }
 
-/// Удалить версии сверх current+previous (best-effort).
+/// Удалить версии сверх current+previous (best-effort), включая failed-*.
 pub fn cleanup_versions(root: &Path) {
     let keep: Vec<String> = [current(root), previous(root)]
         .into_iter()
@@ -143,9 +143,53 @@ pub fn cleanup_versions(root: &Path) {
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let rel = format!("versions/{name}");
-        if !keep.contains(&rel) && !name.starts_with("failed-") {
+        if !keep.contains(&rel) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
+    }
+}
+
+/// Снимок указателей current/previous (для транзакционного обновления/отката).
+#[derive(Debug, Clone)]
+pub struct PointerSnapshot {
+    pub current: Option<Pointer>,
+    pub previous: Option<Pointer>,
+}
+
+pub fn snapshot_pointers(root: &Path) -> PointerSnapshot {
+    PointerSnapshot {
+        current: current(root),
+        previous: previous(root),
+    }
+}
+
+/// Точное восстановление обоих указателей, включая удаление файла,
+/// если в снимке было None. Запись — atomic (tmp + rename).
+pub fn restore_pointers(root: &Path, snap: &PointerSnapshot) -> Result<(), String> {
+    // current
+    match &snap.current {
+        Some(p) => write_pointer(root, "current.json", p)?,
+        None => {
+            let _ = std::fs::remove_file(root.join("current.json"));
+        }
+    }
+    match &snap.previous {
+        Some(p) => write_pointer(root, "previous.json", p)?,
+        None => {
+            let _ = std::fs::remove_file(root.join("previous.json"));
+        }
+    }
+    Ok(())
+}
+
+/// Удалить устаревшие staging-каталоги (best-effort).
+pub fn cleanup_staging(root: &Path) {
+    let staging = root.join("staging");
+    let Ok(rd) = std::fs::read_dir(&staging) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let _ = std::fs::remove_dir_all(entry.path());
     }
 }
 
@@ -252,6 +296,45 @@ mod tests {
         };
         write_pointer(&tmp, "current.json", &p).unwrap();
         assert_eq!(current_dir(&tmp), tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn snapshot_restore_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("nodus-snap-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let cur = Pointer {
+            version: "2.0.0".into(),
+            dir: "versions/2.0.0-aaaa".into(),
+            sha256: String::new(),
+            installed_at: String::new(),
+            source: "downloaded".into(),
+        };
+        write_pointer(&tmp, "current.json", &cur).unwrap();
+        // previous = None
+        let snap = snapshot_pointers(&tmp);
+        assert!(snap.previous.is_none());
+        // create previous
+        let prev = Pointer {
+            version: "1.9.0".into(),
+            dir: "versions/1.9.0-bbbb".into(),
+            sha256: String::new(),
+            installed_at: String::new(),
+            source: "downloaded".into(),
+        };
+        write_pointer(&tmp, "previous.json", &prev).unwrap();
+        // now delete previous file to simulate None in snapshot? instead test restore to None
+        let snap2 = snapshot_pointers(&tmp);
+        assert!(snap2.previous.is_some());
+        // remove previous file
+        let _ = std::fs::remove_file(tmp.join("previous.json"));
+        // restore snap2 should recreate previous
+        restore_pointers(&tmp, &snap2).unwrap();
+        assert_eq!(previous(&tmp).unwrap().version, "1.9.0");
+        // restore snap (previous=None) should delete previous file
+        restore_pointers(&tmp, &snap).unwrap();
+        assert!(previous(&tmp).is_none());
+        assert_eq!(current(&tmp).unwrap().version, "2.0.0");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
