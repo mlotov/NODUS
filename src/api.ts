@@ -61,6 +61,8 @@ export const api = {
   tgGetLink: () => invoke<string>("tg_get_link"),
   tgSetEnabled: (enabled: boolean) =>
     invoke<boolean>("tg_set_enabled", { enabled }),
+  tgUpdateConfig: (host: string, port: number, secret: string) =>
+    invoke<void>("tg_update_config", { host, port, secret }),
   zapretStatus: () => invoke<ZapretStatus>("zapret_status"),
   zapretApply: (strategyId: string) =>
     invoke<void>("zapret_apply", { strategyId }),

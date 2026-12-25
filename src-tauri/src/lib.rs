@@ -281,6 +281,18 @@ async fn tg_set_enabled(state: State<'_, AppState>, enabled: bool) -> Result<boo
 }
 
 #[tauri::command]
+fn tg_update_config(state: State<'_, AppState>, host: String, port: u16, secret: String) -> Result<(), String> {
+    if secret.len() != 32 || !secret.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("секрет должен быть 32 hex-символа".into());
+    }
+    let mut cfg = state.config.lock().unwrap();
+    cfg.tg.host = host;
+    cfg.tg.port = port;
+    cfg.tg.secret = secret;
+    Ok(())
+}
+
+#[tauri::command]
 fn zapret_status() -> ZapretStatus {
     zapret_status_inner()
 }
@@ -693,6 +705,7 @@ pub fn run() {
             get_dashboard,
             tg_get_link,
             tg_set_enabled,
+            tg_update_config,
             zapret_status,
             zapret_apply,
             get_diagnostics,
