@@ -130,6 +130,8 @@ pub struct ServerCtx {
     tcp_failures: StdMutex<HashMap<(String, u16), (u32, Instant)>>,
     /// CF-воркеры: домены на cooldown (429 — до конца суток, 5xx/сеть — 60 c).
     worker_exhausted: StdMutex<HashMap<String, Instant>>,
+    /// Время последнего залогированного bad handshake (rate-limit шума).
+    last_bad_handshake: StdMutex<Option<Instant>>,
 }
 
 impl ServerCtx {
@@ -209,6 +211,7 @@ pub async fn serve(config: ProxyConfig, log: Arc<dyn LogSink>) -> Result<ProxyHa
         appdata_profile: StdMutex::new(AppdataProfile::default()),
         tcp_failures: StdMutex::new(HashMap::new()),
         worker_exhausted: StdMutex::new(HashMap::new()),
+        last_bad_handshake: StdMutex::new(None),
     });
 
     let (tx, rx) = oneshot::channel::<()>();
@@ -431,7 +434,21 @@ async fn handle_client(stream: TcpStream, label: String, ctx: Arc<ServerCtx>) ->
         Some(h) => h,
         None => {
             ctx.stats.inc_connections_bad();
-            ctx.log.log(LogLevel::Warn, format!("[{label}] bad handshake"));
+            // Чужой/устаревший секрет (например, старый прокси в Telegram Desktop)
+            // стучится постоянно — не забиваем этим лог, пишем не чаще раза в 10 c.
+            let mut last = ctx.last_bad_handshake.lock().unwrap();
+            let now = Instant::now();
+            let should_log = match *last {
+                Some(t) => now.duration_since(t) >= Duration::from_secs(10),
+                None => true,
+            };
+            if should_log {
+                *last = Some(now);
+                ctx.log.log(
+                    LogLevel::Debug,
+                    format!("[{label}] bad handshake (чужой секрет?)"),
+                );
+            }
             return Ok(());
         }
     };

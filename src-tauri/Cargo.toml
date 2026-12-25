@@ -9,6 +9,13 @@ license = "MIT"
 name = "nodus_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Tauri 2: без этой фичи release-сборка грузит devUrl (localhost:1420) вместо
+# встроенного фронтенда. `npm run tauri build` включает её сам, `cargo build
+# --release` — нет, поэтому объявляем явно.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

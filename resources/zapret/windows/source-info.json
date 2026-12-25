@@ -1,0 +1,226 @@
+{
+    "version":  "2.0.0",
+    "source":  "https://github.com/Flowseal/zapret-discord-youtube",
+    "files":  [
+                  {
+                      "path":  "LICENSE.txt",
+                      "sha256":  "8ea76af265366af6ef96595705ad21cafab82f2786203ae70d29a970260434dc",
+                      "size":  2151
+                  },
+                  {
+                      "path":  "strategies.json",
+                      "sha256":  "08447fcd36ea5b83548f5b4aff57cd7e78177a55265b73c1a57e56f904066baa",
+                      "size":  79918
+                  },
+                  {
+                      "path":  "bin/ACTIVE_DISCORD_UDP.bin",
+                      "sha256":  "2fe18b3bd20807d36704d0b072092ee49ae84edca907a4420ab9a0f0f28fddcf",
+                      "size":  1200
+                  },
+                  {
+                      "path":  "bin/ACTIVE_GAME_UDP.bin",
+                      "sha256":  "e065870cb0d13152e6132807bbf42218a9e7cd8d96f5602b61674cc540f3a56e",
+                      "size":  1250
+                  },
+                  {
+                      "path":  "bin/cygwin1.dll",
+                      "sha256":  "103104a52e5293ce418944725df19e2bf81ad9269b9a120d71d39028e821499b",
+                      "size":  2954293
+                  },
+                  {
+                      "path":  "bin/quic_initial_4pda_to.bin",
+                      "sha256":  "e065870cb0d13152e6132807bbf42218a9e7cd8d96f5602b61674cc540f3a56e",
+                      "size":  1250
+                  },
+                  {
+                      "path":  "bin/quic_initial_5ka_ru.bin",
+                      "sha256":  "247dcd97f53bfae5482e4b2b66acdb01e48ee6c29c5ca526c9b241fa38c233b5",
+                      "size":  1250
+                  },
+                  {
+                      "path":  "bin/quic_initial_lemana_pro.bin",
+                      "sha256":  "c2ff932a40d69a61321c1fa091a6182e16a2fb85f36881b6864f864f07508848",
+                      "size":  1357
+                  },
+                  {
+                      "path":  "bin/quic_initial_rutube_ru.bin",
+                      "sha256":  "74b1dfbdec125263c9407436658b0a848b8f0a934b8063d11571a6a2146a4a7b",
+                      "size":  1357
+                  },
+                  {
+                      "path":  "bin/quic_initial_steamcommunity_com.bin",
+                      "sha256":  "2fe18b3bd20807d36704d0b072092ee49ae84edca907a4420ab9a0f0f28fddcf",
+                      "size":  1200
+                  },
+                  {
+                      "path":  "bin/quic_initial_steamstatic_com.bin",
+                      "sha256":  "4f1468adcc30ac7ffd9e04627c7289968f8c4ae476626d05f282da8064fe64b4",
+                      "size":  1357
+                  },
+                  {
+                      "path":  "bin/quic_initial_steam_chat_com.bin",
+                      "sha256":  "1da1407166f5d2ade80f1d3c86d828178e13f08050c40fda2b0a4d276318642a",
+                      "size":  1357
+                  },
+                  {
+                      "path":  "bin/quic_initial_tencent_com.bin",
+                      "sha256":  "d250051d6200946a7ba0629c59c5641432957fa3513081a6c3c5aaa91a62ac03",
+                      "size":  1231
+                  },
+                  {
+                      "path":  "bin/quic_initial_www_google_com.bin",
+                      "sha256":  "f4589c57749f956bb30538197a521d7005f8b0a8723b4707e72405e51ddac50a",
+                      "size":  1200
+                  },
+                  {
+                      "path":  "bin/quic_initial_www_google_com_2.bin",
+                      "sha256":  "0a396c1cc4114927e543a708cb674cffcf8d88147df5f4871fd7d83d4a3fc1cd",
+                      "size":  1250
+                  },
+                  {
+                      "path":  "bin/quic_initial_www_google_com_3.bin",
+                      "sha256":  "790ebc8b60f2cf0c84ba6ed3c8ab2573353e4771fb44cb43185b7ef9ba372ce8",
+                      "size":  1200
+                  },
+                  {
+                      "path":  "bin/stun.bin",
+                      "sha256":  "9cd5469309780ca56c0bd97266524a48c7ee529d02c3179cfecb20b260a59641",
+                      "size":  100
+                  },
+                  {
+                      "path":  "bin/stun2.bin",
+                      "sha256":  "b7c2497496039c541f7337ac8536813f0a1cf52363ab2faa5213b7816d458813",
+                      "size":  120
+                  },
+                  {
+                      "path":  "bin/tls_clienthello_4pda_to.bin",
+                      "sha256":  "eefeaf09dde8d69b1f176212541f63c68b314a33a335eced99a8a29f17254da8",
+                      "size":  284
+                  },
+                  {
+                      "path":  "bin/tls_clienthello_5ka_ru.bin",
+                      "sha256":  "1e8871e272591c5a277d38a6166af597c1fecb1cf58e85162e8f1968ec08d018",
+                      "size":  654
+                  },
+                  {
+                      "path":  "bin/tls_clienthello_awswaf_com.bin",
+                      "sha256":  "6405e264eff9f33632e727f6d696ff39503d3652f0f0be00921f06f97720a5b0",
+                      "size":  1100
+                  },
+                  {
+                      "path":  "bin/tls_clienthello_max_ru.bin",
+                      "sha256":  "4ee0870abe0a0128600b0095189987ba1d210dae8bf963bc725aff49cf922624",
+                      "size":  664
+                  },
+                  {
+                      "path":  "bin/tls_clienthello_sochi_park.bin",
+                      "sha256":  "ad552922acfe029521da884ea29f4bb28bb6bdcee9b1a70b46adbfd266c11d4d",
+                      "size":  244
+                  },
+                  {
+                      "path":  "bin/tls_clienthello_steamstatic_com.bin",
+                      "sha256":  "3f8ba0b0de17a3feda593ef2cd82a1b44ca566f96acaa42f6fccd69f2484ecea",
+                      "size":  1100
+                  },
+                  {
+                      "path":  "bin/tls_clienthello_steam_chat_com.bin",
+                      "sha256":  "388e9a09bb2758ebbce34a0e27d8efa41bbd59954c9c32d8fb74b4bce2d99c67",
+                      "size":  1100
+                  },
+                  {
+                      "path":  "bin/tls_clienthello_teamspeak_com.bin",
+                      "sha256":  "1336b7529c050a9c5a4728368430686311c448d4b3ba61bfc8d1e10a15de438a",
+                      "size":  1100
+                  },
+                  {
+                      "path":  "bin/tls_clienthello_www_google_com.bin",
+                      "sha256":  "936c2bee4cfb80aa3c426b2dcbcc834b3fbcd1adb17172959dc569c73a14275c",
+                      "size":  681
+                  },
+                  {
+                      "path":  "bin/tls_clienthello_www_google_com_2.bin",
+                      "sha256":  "b307219d4729ca5b2a7de8b905fb896356b29d86163dd6eef06a4c0ea269cf55",
+                      "size":  717
+                  },
+                  {
+                      "path":  "bin/tls_clienthello_www_google_com_3.bin",
+                      "sha256":  "05e92aa4d8648b0a9ed29cbab02cb9ac495cb84c07b321715207c13c80489cbc",
+                      "size":  600
+                  },
+                  {
+                      "path":  "bin/tls_clienthello_www_sferum_ru.bin",
+                      "sha256":  "e6dd8d724eecc6a7340bf64e2ebec81c60bc4e078c6f702b4b6ba9bf184180ad",
+                      "size":  661
+                  },
+                  {
+                      "path":  "bin/WinDivert.dll",
+                      "sha256":  "16abd6a029e65557c6a309bea7b13bf81fff4e193567582e1cddbf6719f323e0",
+                      "size":  47616
+                  },
+                  {
+                      "path":  "bin/WinDivert64.sys",
+                      "sha256":  "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2",
+                      "size":  94144
+                  },
+                  {
+                      "path":  "bin/winws2.exe",
+                      "sha256":  "9f03a077ddf22cc5704176bd5c2bcbf54246f83bf3f04d001301f91e2408ed2d",
+                      "size":  667136
+                  },
+                  {
+                      "path":  "lists/ipset-all.txt",
+                      "sha256":  "19123a22bf1108815c07bda3cda8df282b30bd63e4939949928969c0fd195873",
+                      "size":  18
+                  },
+                  {
+                      "path":  "lists/ipset-all.txt.backup",
+                      "sha256":  "63823a2023139b764f93338ffba5836ad92c8c4f5b114205912d710d09a592ab",
+                      "size":  577240
+                  },
+                  {
+                      "path":  "lists/ipset-exclude.txt",
+                      "sha256":  "1d2c30e0c5f6683b050cf3ada6bac5e637a20c875081d9eff718a3c04a570a63",
+                      "size":  162
+                  },
+                  {
+                      "path":  "lists/list-exclude.txt",
+                      "sha256":  "f08ca11b61e1b2acb379242aff955c5ec56de7bb64940e17dd877253157bcf39",
+                      "size":  1761
+                  },
+                  {
+                      "path":  "lists/list-general.txt",
+                      "sha256":  "1ffe3da68a9f4269f1201112775a7334dd756eda9bfbfdda8bb24de6b4fffd4e",
+                      "size":  1084
+                  },
+                  {
+                      "path":  "lists/list-google.txt",
+                      "sha256":  "4104b8f5119f76a3642e3176987bbcf817d98daa4899a7ecf9ee2c254958e33b",
+                      "size":  453
+                  },
+                  {
+                      "path":  "lua/blobs.lua",
+                      "sha256":  "7442f8f32d4d72ef6b24b754f02c9dbba2e40b0c609865350178a21ac984b18e",
+                      "size":  3464
+                  },
+                  {
+                      "path":  "lua/quic-upgrade.lua",
+                      "sha256":  "3442b4a6a2cf17231750ea679a46f3f555a664f53b8fbf7d1b4cfb9b6d23c6b1",
+                      "size":  870
+                  },
+                  {
+                      "path":  "lua/wssize-retry.lua",
+                      "sha256":  "e4b9c19ce54f1ff5a6e8cd775147fc6e43d8bfeb6f1865210ee67a264a67608e",
+                      "size":  3231
+                  },
+                  {
+                      "path":  "lua/zapret-antidpi.lua",
+                      "sha256":  "fa6097a0eb3bec5f5590b069ee77bec535e55d2bbbaa1213d6ac4e45b71fdae6",
+                      "size":  57255
+                  },
+                  {
+                      "path":  "lua/zapret-lib.lua",
+                      "sha256":  "8730684334f79f4da1330f682dd14dafa7e7b29445201b36e0c6fc07a3d7c3cc",
+                      "size":  99556
+                  }
+              ]
+}
