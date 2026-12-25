@@ -13,6 +13,7 @@
 //! Пулы соединений, CF H2 и Fake TLS — следующие этапы (разделы 5 и 11 брифа).
 
 pub mod cf_domains;
+pub mod cf_h2;
 pub mod config;
 pub mod consts;
 pub mod crypto;

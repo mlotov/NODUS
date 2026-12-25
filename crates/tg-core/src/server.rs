@@ -257,8 +257,12 @@ async fn handle_client(
         }
     }
 
-    let _ = chosen_domain.ok_or_else(|| "all ws domains failed".to_string())?;
-    let ws_stream = ws_stream.ok_or_else(|| "no ws stream".to_string())?;
+    // CF H2 fallback if all WS domains failed
+    if ws_stream.is_none() {
+        log.log(LogLevel::Warn, format!("[{}] all WS domains failed, trying CF H2", label));
+        return crate::cf_h2::relay_cf_h2(rd, wr, dc as i32, is_media, label, log, &relay_init, ctx).await;
+    }
+    let ws_stream = ws_stream.unwrap();
     let (mut ws_sink, mut ws_src) = ws_stream.split();
 
     // send relay_init
