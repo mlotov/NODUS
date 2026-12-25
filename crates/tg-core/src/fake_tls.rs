@@ -131,3 +131,89 @@ mod tests {
         assert!(ch.windows(11).any(|w| w == b"example.com"));
     }
 }
+
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use x25519_dalek::{EphemeralSecret, PublicKey};
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Replay cache: хранит увиденные client random (32 байта) с меткой времени.
+pub struct ReplayCache {
+    seen: std::collections::HashMap<[u8; 32], u64>,
+    ttl_secs: u64,
+}
+
+impl ReplayCache {
+    pub fn new(ttl_secs: u64) -> Self {
+        Self { seen: std::collections::HashMap::new(), ttl_secs }
+    }
+
+    pub fn check_and_insert(&mut self, random: [u8; 32], now: u64) -> bool {
+        // удалить устаревшие
+        self.seen.retain(|_, t| now.saturating_sub(*t) <= self.ttl_secs);
+        if self.seen.contains_key(&random) {
+            return false; // replay
+        }
+        self.seen.insert(random, now);
+        true
+    }
+}
+
+/// Сгенерировать client random (32 байта) с HMAC от секрета.
+pub fn make_client_random(secret: &[u8], timestamp: u64) -> [u8; 32] {
+    let mut mac = HmacSha256::new_from_slice(secret).expect("hmac key");
+    mac.update(&timestamp.to_be_bytes());
+    let result = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&result[..32]);
+    out
+}
+
+/// X25519: сгенерировать ephemeral keypair, вернуть (secret_bytes, public_bytes).
+pub fn x25519_keypair() -> ([u8; 32], [u8; 32]) {
+    let mut sk = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut sk);
+    let secret = x25519_dalek::StaticSecret::from(sk);
+    let public = PublicKey::from(&secret);
+    (sk, public.to_bytes())
+}
+
+/// X25519: вычислить shared secret из нашего secret и публичного ключа пира.
+pub fn x25519_shared(secret_bytes: &[u8; 32], peer_public: &[u8; 32]) -> [u8; 32] {
+    let secret = x25519_dalek::StaticSecret::from(*secret_bytes);
+    let peer = PublicKey::from(*peer_public);
+    *secret.diffie_hellman(&peer).as_bytes()
+}
+
+#[cfg(test)]
+mod fake_tls_extra_tests {
+    use super::*;
+
+    #[test]
+    fn replay_cache_detects_replay() {
+        let mut cache = ReplayCache::new(120);
+        let r = [1u8; 32];
+        assert!(cache.check_and_insert(r, 100));
+        assert!(!cache.check_and_insert(r, 101));
+        // после TTL — снова ok
+        assert!(cache.check_and_insert(r, 300));
+    }
+
+    #[test]
+    fn client_random_deterministic() {
+        let s = b"secret";
+        let r1 = make_client_random(s, 42);
+        let r2 = make_client_random(s, 42);
+        assert_eq!(r1, r2);
+    }
+
+    #[test]
+    fn x25519_roundtrip() {
+        let (sk1, pk1) = x25519_keypair();
+        let (sk2, pk2) = x25519_keypair();
+        let ss1 = x25519_shared(&sk1, &pk2);
+        let ss2 = x25519_shared(&sk2, &pk1);
+        assert_eq!(ss1, ss2);
+    }
+}
