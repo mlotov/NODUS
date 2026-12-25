@@ -1,6 +1,6 @@
 [package]
 name = "nodus"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "NODUS — Zapret + Telegram proxy in one lightweight desktop app"
 license = "MIT"
