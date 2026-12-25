@@ -195,37 +195,70 @@ async fn handle_client(
         })
         .unwrap_or_else(|| "149.154.167.220".to_string());
 
-    let domain = ws_domains(dc as i32, is_media)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| format!("kws{}.web.telegram.org", dc));
-
-    log.log(LogLevel::Info, format!("[{}] DC{}{} -> {}", label, dc, if is_media { " media" } else { "" }, domain));
-
-    // connect TCP + TLS
-    let tcp = TcpStream::connect((ip.as_str(), 443u16)).await.map_err(|e| e.to_string())?;
-    let _ = tcp.set_nodelay(true);
+    let domains: Vec<String> = {
+        let mut d = ws_domains(dc as i32, is_media);
+        if d.is_empty() {
+            d.push(format!("kws{}.web.telegram.org", dc));
+        }
+        d
+    };
 
     let mut roots = RootCertStore::empty();
     roots.extend(TLS_SERVER_ROOTS.iter().cloned());
-    let tls_cfg = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(tls_cfg));
-    let server_name = ServerName::try_from(domain.clone()).map_err(|e| format!("{}", e))?;
-    let tls_stream = connector.connect(server_name, tcp).await.map_err(|e| e.to_string())?;
 
-    // WS handshake
-    let key = tokio_tungstenite::tungstenite::handshake::client::generate_key();
-    let request = http::Request::builder()
-        .uri(format!("wss://{}/apiws", domain))
-        .header("Host", &domain)
-        .header("Connection", "Upgrade")
-        .header("Upgrade", "websocket")
-        .header("Sec-WebSocket-Version", "13")
-        .header("Sec-WebSocket-Key", key)
-        .body(())
-        .map_err(|e| e.to_string())?;
+    let mut chosen_domain: Option<String> = None;
+    let mut ws_stream: Option<tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>> = None;
 
-    let (ws_stream, _resp) = client_async(request, tls_stream).await.map_err(|e| e.to_string())?;
+    for dom in &domains {
+        log.log(LogLevel::Info, format!("[{}] DC{}{} -> {} ({})", label, dc, if is_media { " media" } else { "" }, dom, ip));
+
+        // TCP
+        let tcp = match TcpStream::connect((ip.as_str(), 443u16)).await {
+            Ok(t) => t,
+            Err(e) => { log.log(LogLevel::Warn, format!("[{}] tcp connect failed {}: {}", label, dom, e)); continue; }
+        };
+        let _ = tcp.set_nodelay(true);
+
+        let tls_cfg = ClientConfig::builder().with_root_certificates(roots.clone()).with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let server_name = match ServerName::try_from(dom.clone()) {
+            Ok(s) => s,
+            Err(e) => { log.log(LogLevel::Warn, format!("[{}] bad server name {}: {}", label, dom, e)); continue; }
+        };
+        let tls_stream = match connector.connect(server_name, tcp).await {
+            Ok(s) => s,
+            Err(e) => { log.log(LogLevel::Warn, format!("[{}] tls failed {}: {}", label, dom, e)); continue; }
+        };
+
+        // WS handshake
+        let key = tokio_tungstenite::tungstenite::handshake::client::generate_key();
+        let request = match http::Request::builder()
+            .uri(format!("wss://{}/apiws", dom))
+            .header("Host", dom)
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", key)
+            .body(()) {
+            Ok(r) => r,
+            Err(e) => { log.log(LogLevel::Warn, format!("[{}] request build failed {}: {}", label, dom, e)); continue; }
+        };
+
+        match client_async(request, tls_stream).await {
+            Ok((stream, _resp)) => {
+                chosen_domain = Some(dom.clone());
+                ws_stream = Some(stream);
+                break;
+            }
+            Err(e) => {
+                log.log(LogLevel::Warn, format!("[{}] ws handshake failed {}: {}", label, dom, e));
+                continue;
+            }
+        }
+    }
+
+    let _ = chosen_domain.ok_or_else(|| "all ws domains failed".to_string())?;
+    let ws_stream = ws_stream.ok_or_else(|| "no ws stream".to_string())?;
     let (mut ws_sink, mut ws_src) = ws_stream.split();
 
     // send relay_init
