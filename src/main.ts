@@ -1,5 +1,6 @@
 import "./styles.css";
 import { api, type Dashboard } from "./api";
+import { check } from "@tauri-apps/plugin-updater";
 
 // Стартовый UI NODUS: каркас окна по брифу (раздел 7). Агент доводит разделы
 // Zapret/Telegram/Logs/Settings до полного брифа; эта разметка — опорная точка,
@@ -129,6 +130,16 @@ async function refresh() {
     (document.querySelector<HTMLInputElement>("#tg-enabled")!).checked = d.tg.running;
     setStatus("обновлено");
     void loadStrategies();
+    if (d.config.check_updates_on_start) {
+      void (async () => {
+        try {
+          const upd = await check();
+          if (upd) setStatus(`доступно обновление ${upd.version}`);
+        } catch {
+          /* ignore */
+        }
+      })();
+    }
   } catch (e) {
     setStatus(`ошибка: ${String(e)}`);
   }

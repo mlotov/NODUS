@@ -700,6 +700,7 @@ pub fn run() {
     state.push_log("[app] NODUS starter: каркас запущен".into());
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             get_dashboard,
