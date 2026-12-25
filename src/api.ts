@@ -98,6 +98,8 @@ export interface ZapretComponentInfo {
   current: ZapretPointer | null;
   previous: ZapretPointer | null;
   root: string;
+  current_dir: string;
+  previous_dir: string;
 }
 
 export interface HostsCheck {
@@ -136,4 +138,5 @@ export const api = {
   getLogs: () => invoke<string[]>("get_logs"),
   exportLogs: (path: string) => invoke<void>("export_logs", { path }),
   openTgLink: () => invoke<void>("open_tg_link"),
+  openZapretDir: () => invoke<string>("open_zapret_dir"),
 };

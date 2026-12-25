@@ -101,6 +101,10 @@ app.innerHTML = `
         <h2>Компонент Zapret</h2>
         <p class="muted small" id="zc-versions">…</p>
         <p class="muted small" id="zc-status"></p>
+        <p class="muted small" style="font-family: ui-monospace, monospace; word-break: break-all;" id="zc-current-dir"></p>
+        <div class="row">
+          <button id="zc-open-dir">Открыть папку zapret</button>
+        </div>
         <div class="row">
           <button id="zc-check">Проверить обновления</button>
           <button id="zc-apply" hidden>Обновить</button>
@@ -396,6 +400,7 @@ async function refreshComponent() {
     el("#zc-versions").textContent = cur
       ? `Zapret (Windows): ${cur.version} (${cur.source === "bundled" ? "встроенная" : "загружено"})`
       : "Zapret (Windows): встроенная (2.0.0)";
+    el("#zc-current-dir").textContent = info.current_dir ? `Каталог: ${info.current_dir}` : "";
     el<HTMLButtonElement>("#zc-rollback").hidden = !prev;
     if (prev) {
       el("#zc-status").textContent = `Предыдущая версия: ${prev.version}`;
@@ -464,6 +469,15 @@ el("#zc-hosts").addEventListener("click", async () => {
     el("#zc-status").textContent = `${r.detail} (${r.system_hosts_path})`;
   } catch (e) {
     el("#zc-status").textContent = `hosts: ${String(e)}`;
+  }
+});
+
+el("#zc-open-dir").addEventListener("click", async () => {
+  try {
+    const p = await api.openZapretDir();
+    setStatus(`Открыта папка: ${p}`);
+  } catch (e) {
+    setStatus(`Не удалось открыть папку: ${String(e)}`);
   }
 });
 

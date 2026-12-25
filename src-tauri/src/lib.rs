@@ -498,9 +498,19 @@ fn read_strategies_from(dir: &PathBuf) -> Option<Vec<StrategyInfo>> {
 }
 
 fn strategies_list() -> Vec<StrategyInfo> {
-    if let Some(list) = read_strategies_from(&runtime_zapret_dir()) {
+    let runtime = runtime_zapret_dir();
+    let current = zapret::store::current_dir(&runtime);
+    // сначала current (валидируемый), затем плоский runtime, затем бандл
+    if let Some(list) = read_strategies_from(&current) {
         if !list.is_empty() {
             return list;
+        }
+    }
+    if current != runtime {
+        if let Some(list) = read_strategies_from(&runtime) {
+            if !list.is_empty() {
+                return list;
+            }
         }
     }
     if let Ok(res) = resource_dir() {
@@ -524,16 +534,34 @@ fn resource_dir() -> Result<PathBuf, String> {
 }
 
 fn zapret_assets_version() -> Option<String> {
-    let p = runtime_zapret_dir().join("source-info.json");
-    let text = std::fs::read_to_string(p).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    v.get("version").and_then(|x| x.as_str()).map(|s| s.to_string())
+    let runtime = runtime_zapret_dir();
+    let current = zapret::store::current_dir(&runtime);
+    for dir in [current, runtime.clone()] {
+        let p = dir.join("source-info.json");
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(s) = v.get("version").and_then(|x| x.as_str()) {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    zapret::store::current(&runtime)
+        .map(|p| p.version)
+        .filter(|s| !s.is_empty())
 }
 
 /// Копирование ассетов zapret в %ProgramData%\NODUS\zapret (при первом запуске
 /// или при смене версии ассетов). Источник: ресурсы приложения.
 fn provision_zapret_assets() -> Result<(), String> {
     let runtime = runtime_zapret_dir();
+    // downloaded-версия уже установлена — не затираем её плоской раскладкой
+    if zapret::store::current(&runtime)
+        .map(|p| !p.dir.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
     let bundled_version = {
         let res = resource_dir()?;
         let candidates = [
@@ -967,11 +995,45 @@ fn zapret_component_info() -> serde_json::Value {
     let root = zapret::store::root_dir();
     let cur = zapret::store::current(&root);
     let prev = zapret::store::previous(&root);
+    let current_dir = zapret::store::current_dir(&root);
+    let previous_dir = prev
+        .as_ref()
+        .map(|p| zapret::store::resolve_pointer_dir(&root, &p.dir))
+        .unwrap_or_else(|| root.clone());
     serde_json::json!({
         "current": cur,
         "previous": prev,
         "root": root.to_string_lossy(),
+        "current_dir": current_dir.to_string_lossy(),
+        "previous_dir": previous_dir.to_string_lossy(),
     })
+}
+
+#[tauri::command]
+fn open_zapret_dir() -> Result<String, String> {
+    let root = zapret::store::root_dir();
+    let dir = zapret::store::current_dir(&root);
+    if !dir.exists() {
+        return Err("каталог zapret не найден".into());
+    }
+    let canon_dir = dir.canonicalize().map_err(|e| e.to_string())?;
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+    if !canon_dir.starts_with(&canon_root) {
+        return Err("путь вне каталога zapret".into());
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = &dir;
+        return Err("открытие папки поддерживается только на Windows".into());
+    }
+    Ok(dir.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -1050,6 +1112,7 @@ fn zapret_apply(state: State<'_, AppState>, strategy_id: String) -> Result<(), S
     };
     let args = vec![
         "install-service".to_string(),
+        "--from-current".to_string(),
         "--strategy".to_string(),
         strategy_id.clone(),
         "--game-filter-tcp".to_string(),
@@ -1451,7 +1514,8 @@ pub fn run() {
             set_autostart,
             get_logs,
             export_logs,
-            open_tg_link
+            open_tg_link,
+            open_zapret_dir
         ])
         .setup(|app| {
             #[cfg(windows)]

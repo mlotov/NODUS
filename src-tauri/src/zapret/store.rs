@@ -50,6 +50,52 @@ pub fn current(root: &Path) -> Option<Pointer> {
     read_pointer(root, "current.json")
 }
 
+/// Резолвит указатель `current.json` в реальный каталог версии.
+/// Пустой/битый/небезопасный указатель → сам `root` (плоская bundled-раскладка).
+/// Относительный путь внутри `root` принимается только если там есть `bin\winws2.exe`.
+pub fn current_dir(root: &Path) -> PathBuf {
+    match current(root) {
+        Some(p) => resolve_pointer_dir(root, &p.dir),
+        None => root.to_path_buf(),
+    }
+}
+
+/// Валидация пути из указателя. Возвращает `root` при любом нарушении:
+/// абсолютный путь, диск (`C:`), `..`, корневой компонент, ADS (`:` в имени),
+/// выход за пределы `root`, отсутствие `bin\winws2.exe`.
+pub fn resolve_pointer_dir(root: &Path, dir: &str) -> PathBuf {
+    if dir.trim().is_empty() {
+        return root.to_path_buf();
+    }
+    let p = Path::new(dir);
+    if p.is_absolute() {
+        return root.to_path_buf();
+    }
+    for comp in p.components() {
+        match comp {
+            std::path::Component::ParentDir => return root.to_path_buf(),
+            std::path::Component::RootDir => return root.to_path_buf(),
+            std::path::Component::Prefix(_) => return root.to_path_buf(),
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(s) => {
+                let s = s.to_string_lossy();
+                if s.is_empty() || s.contains(':') {
+                    return root.to_path_buf();
+                }
+            }
+        }
+    }
+    let joined = root.join(p);
+    if !joined.starts_with(root) {
+        return root.to_path_buf();
+    }
+    if joined.join("bin").join("winws2.exe").exists() {
+        joined
+    } else {
+        root.to_path_buf()
+    }
+}
+
 pub fn previous(root: &Path) -> Option<Pointer> {
     read_pointer(root, "previous.json")
 }
@@ -139,6 +185,74 @@ mod tests {
             version_dir_name("2.0.0", "d684dd566ff286a4"),
             "versions/2.0.0-d684dd56"
         );
+    }
+
+    #[test]
+    fn current_dir_empty_pointer_returns_root() {
+        let tmp = std::env::temp_dir().join(format!("nodus-cd-empty-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let p = Pointer {
+            version: "2.0.0".into(),
+            dir: String::new(),
+            sha256: String::new(),
+            installed_at: String::new(),
+            source: "bundled".into(),
+        };
+        write_pointer(&tmp, "current.json", &p).unwrap();
+        assert_eq!(current_dir(&tmp), tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn current_dir_rejects_traversal() {
+        let tmp = std::env::temp_dir().join(format!("nodus-cd-trav-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        for bad in ["../../evil", "C:\\Windows", "/etc", "versions/..", "versions:a"] {
+            let p = Pointer {
+                version: "x".into(),
+                dir: bad.into(),
+                sha256: String::new(),
+                installed_at: String::new(),
+                source: "downloaded".into(),
+            };
+            write_pointer(&tmp, "current.json", &p).unwrap();
+            assert_eq!(current_dir(&tmp), tmp, "bad dir should fall back: {bad}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn current_dir_resolves_version_with_bin() {
+        let tmp = std::env::temp_dir().join(format!("nodus-cd-ver-{}", std::process::id()));
+        let vdir = tmp.join("versions").join("2.1.0-abcd1234");
+        let _ = std::fs::create_dir_all(vdir.join("bin"));
+        let _ = std::fs::write(vdir.join("bin").join("winws2.exe"), b"");
+        let p = Pointer {
+            version: "2.1.0".into(),
+            dir: "versions/2.1.0-abcd1234".into(),
+            sha256: String::new(),
+            installed_at: String::new(),
+            source: "downloaded".into(),
+        };
+        write_pointer(&tmp, "current.json", &p).unwrap();
+        assert_eq!(current_dir(&tmp), vdir);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn current_dir_fallback_without_bin() {
+        let tmp = std::env::temp_dir().join(format!("nodus-cd-nobin-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let p = Pointer {
+            version: "2.1.0".into(),
+            dir: "versions/2.1.0-abcd1234".into(),
+            sha256: String::new(),
+            installed_at: String::new(),
+            source: "downloaded".into(),
+        };
+        write_pointer(&tmp, "current.json", &p).unwrap();
+        assert_eq!(current_dir(&tmp), tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
