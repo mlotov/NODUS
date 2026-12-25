@@ -29,8 +29,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, State, WindowEvent,
+    AppHandle, Emitter, Manager, State, WindowEvent,
 };
+
+pub mod zapret;
 
 const SERVICE_NAME: &str = "NodusZapret";
 
@@ -66,6 +68,24 @@ pub struct AppConfig {
     pub check_updates_on_start: bool,
     #[serde(default)]
     pub autostart: bool,
+    /// Режим обновления zapret: notify | download-prompt | auto.
+    #[serde(default = "default_update_mode")]
+    pub zapret_update_mode: String,
+    /// Проверять обновления zapret при старте (не чаще раза в 24 ч).
+    #[serde(default = "default_true")]
+    pub zapret_check_on_start: bool,
+    /// Канал: signed | upstream-direct.
+    #[serde(default = "default_update_source")]
+    pub zapret_update_source: String,
+    #[serde(default)]
+    pub zapret_last_checked_at: Option<String>,
+}
+
+fn default_update_mode() -> String {
+    "notify".into()
+}
+fn default_update_source() -> String {
+    "upstream-direct".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +168,10 @@ impl Default for AppConfig {
             stop_zapret_on_exit: false,
             check_updates_on_start: true,
             autostart: false,
+            zapret_update_mode: default_update_mode(),
+            zapret_check_on_start: true,
+            zapret_update_source: default_update_source(),
+            zapret_last_checked_at: None,
         }
     }
 }
@@ -532,6 +556,23 @@ fn provision_zapret_assets() -> Result<(), String> {
     if runtime.join("bin").join("winws2.exe").exists() && runtime.join("strategies.json").exists() {
         let cur_version = zapret_assets_version();
         if src_version.is_none() || cur_version == src_version {
+            // Ассеты уже на месте — но указатель версии мог не записаться
+            // (обновление с прежней сборки). Досоздаём, чтобы проверка
+            // обновлений знала текущую версию.
+            if zapret::store::current(&runtime).is_none() {
+                let version = src_version
+                    .clone()
+                    .or_else(zapret_assets_version)
+                    .unwrap_or_else(|| "2.0.0".into());
+                let pointer = zapret::store::Pointer {
+                    version,
+                    dir: String::new(),
+                    sha256: String::new(),
+                    installed_at: String::new(),
+                    source: "bundled".into(),
+                };
+                let _ = zapret::store::write_pointer(&runtime, "current.json", &pointer);
+            }
             return Ok(());
         }
     }
@@ -558,6 +599,20 @@ fn provision_zapret_assets() -> Result<(), String> {
         Ok(())
     }
     copy_dir(&bundled_version, &runtime)?;
+
+    // Заводской (bundled) указатель версии: без него проверка обновлений
+    // считает, что текущей версии нет, и предлагает «обновить» на ту же.
+    if zapret::store::current(&runtime).is_none() {
+        let version = src_version.clone().unwrap_or_else(|| "2.0.0".into());
+        let pointer = zapret::store::Pointer {
+            version,
+            dir: String::new(), // пустой dir = плоская раскладка (сам runtime)
+            sha256: String::new(),
+            installed_at: String::new(),
+            source: "bundled".into(),
+        };
+        let _ = zapret::store::write_pointer(&runtime, "current.json", &pointer);
+    }
 
     // пользовательские списки-заглушки
     let lists = runtime.join("lists");
@@ -768,6 +823,165 @@ async fn tg_update_config(
         let _ = tg_start_impl(&state).await;
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------- zapret component update
+
+#[tauri::command]
+async fn zapret_check_update(state: State<'_, AppState>) -> Result<zapret::update::UpdateCheck, String> {
+    let (mode, app_version) = {
+        let c = state.config.lock().unwrap();
+        (
+            zapret::channel::SourceMode::parse(&c.zapret_update_source),
+            env!("CARGO_PKG_VERSION").to_string(),
+        )
+    };
+    let res = zapret::update::check(mode, &app_version).await;
+    {
+        let mut c = state.config.lock().unwrap();
+        c.zapret_last_checked_at = Some(res.checked_at.clone());
+    }
+    state.save();
+    Ok(res)
+}
+
+#[tauri::command]
+async fn zapret_apply_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    dry_run: Option<bool>,
+) -> Result<String, String> {
+    let (mode, app_version, ipset_mode) = {
+        let c = state.config.lock().unwrap();
+        (
+            zapret::channel::SourceMode::parse(&c.zapret_update_source),
+            env!("CARGO_PKG_VERSION").to_string(),
+            c.ipset_filter_mode.clone(),
+        )
+    };
+    let check = zapret::update::check(mode, &app_version).await;
+    if let Some(reason) = &check.reason {
+        return Err(reason.clone());
+    }
+    if !check.update_available {
+        return Ok("уже актуально".into());
+    }
+    let entry = match mode {
+        zapret::channel::SourceMode::Signed => zapret::channel::fetch_manifest()
+            .await
+            .and_then(|m| m.pick_windows(&app_version).cloned()),
+        zapret::channel::SourceMode::UpstreamDirect => zapret::channel::fetch_upstream_entry().await,
+    }?;
+
+    let app2 = app.clone();
+    let progress = move |p: zapret::update::Progress| {
+        let _ = app2.emit("zapret-update-progress", &p);
+    };
+    let (staging, extracted) = zapret::update::stage_download(&entry, &progress).await?;
+    if dry_run.unwrap_or(false) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Ok(format!("dry-run: {} готов к установке", entry.version));
+    }
+
+    let sha = zapret::downloader::sha256_file(&staging.join("download.zip")).unwrap_or_default();
+    let pointer = zapret::update::install_staged(&extracted, &staging, &entry, &sha, &ipset_mode)?;
+
+    // Пересоздать службу на новой версии (UAC один раз).
+    let strategy = {
+        let c = state.config.lock().unwrap();
+        c.zapret_strategy.clone().unwrap_or_else(|| "general".into())
+    };
+    let (gf_tcp, gf_udp, ytw) = {
+        let c = state.config.lock().unwrap();
+        let (t, u) = match c.game_filter_mode.as_str() {
+            "all" => (c.game_filter_tcp_range.clone(), c.game_filter_udp_range.clone()),
+            "tcp" => (c.game_filter_tcp_range.clone(), "12".into()),
+            "udp" => ("12".into(), c.game_filter_udp_range.clone()),
+            _ => ("12".into(), "12".into()),
+        };
+        (t, u, c.youtube_ws_mode.clone())
+    };
+    let args = vec![
+        "install-service".to_string(),
+        "--from-current".to_string(),
+        "--strategy".to_string(),
+        strategy,
+        "--game-filter-tcp".to_string(),
+        gf_tcp,
+        "--game-filter-udp".to_string(),
+        gf_udp,
+        "--youtube-ws-mode".to_string(),
+        ytw,
+        "--ipset-mode".to_string(),
+        ipset_mode,
+    ];
+    if let Err(e) = run_helper(&args) {
+        // откат указателей
+        let _ = zapret::update::rollback_pointers();
+        return Err(format!("служба не переустановлена: {e}"));
+    }
+    zapret::store::cleanup_versions(&zapret::store::root_dir());
+    state.push_log(format!("[zapret] обновлён до {}", pointer.version));
+    Ok(format!("zapret обновлён до {}", pointer.version))
+}
+
+#[tauri::command]
+fn zapret_rollback(state: State<'_, AppState>) -> Result<String, String> {
+    let prev = zapret::update::rollback_pointers()?
+        .ok_or_else(|| "нет предыдущей версии для отката".to_string())?;
+    let strategy = {
+        let c = state.config.lock().unwrap();
+        c.zapret_strategy.clone().unwrap_or_else(|| "general".into())
+    };
+    let (gf_tcp, gf_udp, ytw) = {
+        let c = state.config.lock().unwrap();
+        let (t, u) = match c.game_filter_mode.as_str() {
+            "all" => (c.game_filter_tcp_range.clone(), c.game_filter_udp_range.clone()),
+            "tcp" => (c.game_filter_tcp_range.clone(), "12".into()),
+            "udp" => ("12".into(), c.game_filter_udp_range.clone()),
+            _ => ("12".into(), "12".into()),
+        };
+        (t, u, c.youtube_ws_mode.clone())
+    };
+    let args = vec![
+        "install-service".to_string(),
+        "--from-current".to_string(),
+        "--strategy".to_string(),
+        strategy,
+        "--game-filter-tcp".to_string(),
+        gf_tcp,
+        "--game-filter-udp".to_string(),
+        gf_udp,
+        "--youtube-ws-mode".to_string(),
+        ytw,
+        "--ipset-mode".to_string(),
+        "loaded".to_string(),
+    ];
+    run_helper(&args)?;
+    state.push_log(format!("[zapret] откат на {}", prev.version));
+    Ok(format!("откат на {}", prev.version))
+}
+
+#[tauri::command]
+fn zapret_component_info() -> serde_json::Value {
+    let root = zapret::store::root_dir();
+    let cur = zapret::store::current(&root);
+    let prev = zapret::store::previous(&root);
+    serde_json::json!({
+        "current": cur,
+        "previous": prev,
+        "root": root.to_string_lossy(),
+    })
+}
+
+#[tauri::command]
+async fn zapret_update_ipset() -> Result<usize, String> {
+    zapret::ipset::update_ipset().await
+}
+
+#[tauri::command]
+async fn zapret_check_hosts() -> Result<zapret::hosts::HostsCheck, String> {
+    zapret::hosts::check_hosts().await
 }
 
 #[tauri::command]
@@ -1226,6 +1440,12 @@ pub fn run() {
             zapret_stop_service,
             zapret_set_options,
             update_app_settings,
+            zapret_check_update,
+            zapret_apply_update,
+            zapret_rollback,
+            zapret_component_info,
+            zapret_update_ipset,
+            zapret_check_hosts,
             get_diagnostics,
             get_strategies,
             set_autostart,

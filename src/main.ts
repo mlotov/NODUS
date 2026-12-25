@@ -96,6 +96,22 @@ app.innerHTML = `
         <button id="diag-run">Диагностика</button>
       </div>
       <ul id="diag-list" class="diag"></ul>
+
+      <div class="card" id="zapret-component">
+        <h2>Компонент Zapret</h2>
+        <p class="muted small" id="zc-versions">…</p>
+        <p class="muted small" id="zc-status"></p>
+        <div class="row">
+          <button id="zc-check">Проверить обновления</button>
+          <button id="zc-apply" hidden>Обновить</button>
+          <button id="zc-rollback" hidden>Откатить на предыдущую версию</button>
+        </div>
+        <div class="row">
+          <button id="zc-ipset">Обновить IPSet</button>
+          <button id="zc-hosts">Проверить hosts</button>
+        </div>
+        <p class="muted small" id="zc-progress"></p>
+      </div>
     </section>
 
     <section data-view="telegram" hidden>
@@ -369,6 +385,88 @@ el("#diag-run").addEventListener("click", async () => {
   }
 });
 
+// --- компонент zapret (автообновление) ---
+let zcUpdateVersion: string | null = null;
+
+async function refreshComponent() {
+  try {
+    const info = await api.zapretComponentInfo();
+    const cur = info.current;
+    const prev = info.previous;
+    el("#zc-versions").textContent = cur
+      ? `Zapret (Windows): ${cur.version} (${cur.source === "bundled" ? "встроенная" : "загружено"})`
+      : "Zapret (Windows): встроенная (2.0.0)";
+    el<HTMLButtonElement>("#zc-rollback").hidden = !prev;
+    if (prev) {
+      el("#zc-status").textContent = `Предыдущая версия: ${prev.version}`;
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+el("#zc-check").addEventListener("click", async () => {
+  el("#zc-status").textContent = "Проверяю…";
+  try {
+    const res = await api.zapretCheckUpdate();
+    if (res.reason) {
+      el("#zc-status").textContent = `Ошибка проверки: ${res.reason}`;
+    } else if (res.update_available) {
+      zcUpdateVersion = res.available_version;
+      el("#zc-status").textContent = `Доступно обновление: ${res.available_version}`;
+      el<HTMLButtonElement>("#zc-apply").hidden = false;
+      el("#zc-apply").textContent = `Обновить до ${res.available_version}`;
+    } else {
+      zcUpdateVersion = null;
+      el("#zc-status").textContent = `Актуально (${res.available_version ?? "?"})`;
+      el<HTMLButtonElement>("#zc-apply").hidden = true;
+    }
+  } catch (e) {
+    el("#zc-status").textContent = `Ошибка: ${String(e)}`;
+  }
+});
+
+el("#zc-apply").addEventListener("click", async () => {
+  el("#zc-status").textContent = "Обновляю… Windows запросит права администратора для перезапуска службы";
+  try {
+    const msg = await api.zapretApplyUpdate(false);
+    el("#zc-status").textContent = msg;
+    el<HTMLButtonElement>("#zc-apply").hidden = true;
+  } catch (e) {
+    el("#zc-status").textContent = `Ошибка обновления: ${String(e)}`;
+  }
+  await refreshComponent();
+});
+
+el("#zc-rollback").addEventListener("click", async () => {
+  try {
+    const msg = await api.zapretRollback();
+    el("#zc-status").textContent = msg;
+  } catch (e) {
+    el("#zc-status").textContent = `Ошибка отката: ${String(e)}`;
+  }
+  await refreshComponent();
+});
+
+el("#zc-ipset").addEventListener("click", async () => {
+  el("#zc-status").textContent = "Обновляю IPSet…";
+  try {
+    const n = await api.zapretUpdateIpset();
+    el("#zc-status").textContent = `IPSet обновлён: ${n} строк. Перезапустите службу, чтобы применить.`;
+  } catch (e) {
+    el("#zc-status").textContent = `IPSet: ${String(e)}`;
+  }
+});
+
+el("#zc-hosts").addEventListener("click", async () => {
+  try {
+    const r = await api.zapretCheckHosts();
+    el("#zc-status").textContent = `${r.detail} (${r.system_hosts_path})`;
+  } catch (e) {
+    el("#zc-status").textContent = `hosts: ${String(e)}`;
+  }
+});
+
 // --- telegram ---
 el("#tg-secret-show").addEventListener("click", () => {
   const input = el<HTMLInputElement>("#tg-secret");
@@ -449,3 +547,4 @@ el("#logs-export").addEventListener("click", async () => {
 });
 
 void refresh();
+void refreshComponent();

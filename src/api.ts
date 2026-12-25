@@ -76,6 +76,36 @@ export interface Dashboard {
   zapret_assets_version: string | null;
 }
 
+export interface ZapretUpdateCheck {
+  current_version: string | null;
+  available_version: string | null;
+  update_available: boolean;
+  source: string;
+  release_notes_url: string;
+  reason: string | null;
+  checked_at: string;
+}
+
+export interface ZapretPointer {
+  version: string;
+  dir: string;
+  sha256: string;
+  installed_at: string;
+  source: string;
+}
+
+export interface ZapretComponentInfo {
+  current: ZapretPointer | null;
+  previous: ZapretPointer | null;
+  root: string;
+}
+
+export interface HostsCheck {
+  up_to_date: boolean;
+  detail: string;
+  system_hosts_path: string;
+}
+
 export const api = {
   getDashboard: () => invoke<Dashboard>("get_dashboard"),
   tgGetLink: () => invoke<string>("tg_get_link"),
@@ -96,6 +126,13 @@ export const api = {
   setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
   updateAppSettings: (payload: Record<string, unknown>) =>
     invoke<void>("update_app_settings", payload),
+  zapretCheckUpdate: () => invoke<ZapretUpdateCheck>("zapret_check_update"),
+  zapretApplyUpdate: (dryRun: boolean) =>
+    invoke<string>("zapret_apply_update", { dryRun }),
+  zapretRollback: () => invoke<string>("zapret_rollback"),
+  zapretComponentInfo: () => invoke<ZapretComponentInfo>("zapret_component_info"),
+  zapretUpdateIpset: () => invoke<number>("zapret_update_ipset"),
+  zapretCheckHosts: () => invoke<HostsCheck>("zapret_check_hosts"),
   getLogs: () => invoke<string[]>("get_logs"),
   exportLogs: (path: string) => invoke<void>("export_logs", { path }),
   openTgLink: () => invoke<void>("open_tg_link"),
