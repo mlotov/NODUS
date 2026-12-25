@@ -7,14 +7,16 @@ if (!app) throw new Error("#app not found");
 
 app.innerHTML = `
   <header class="topbar">
-    <div class="brand">◆ NODUS</div>
+    <div class="brand"><img class="brand-icon" src="/icon.png" alt="" /><span>NODUS</span></div>
     <nav class="tabs" id="tabs">
-      <button data-tab="dashboard" class="active">Обзор</button>
-      <button data-tab="zapret">Zapret</button>
-      <button data-tab="telegram">Telegram Proxy</button>
-      <button data-tab="logs">Журналы</button>
-      <button data-tab="settings">Настройки</button>
+      <button data-tab="dashboard" class="active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Обзор</button>
+      <button data-tab="zapret"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 4 6v6c0 5 3.5 9.5 8 10 4.5-.5 8-5 8-10V6l-8-4z"/></svg>Zapret</button>
+      <button data-tab="telegram"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4 20-7z"/></svg>Telegram</button>
+      <button data-tab="logs"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>Журналы</button>
+      <button data-tab="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>Настройки</button>
     </nav>
+    <div class="topbar-spacer"></div>
+    <span class="topbar-meta">v0.1.2</span>
   </header>
 
   <main>
@@ -22,25 +24,25 @@ app.innerHTML = `
       <div class="cards">
         <div class="card">
           <h2>Zapret <span class="hint">(YouTube / Discord)</span></h2>
-          <p><span id="zapret-dot" class="dot"></span> <span id="zapret-state">…</span></p>
+          <p><span id="zapret-dot" class="dot"></span> <span id="zapret-state">—</span></p>
           <p class="muted" id="zapret-detail"></p>
           <p class="muted small" id="zapret-strategy"></p>
           <div class="row">
-            <button id="zapret-toggle">Вкл / выкл</button>
+            <button id="zapret-toggle" class="btn-ghost">Вкл / выкл</button>
             <button id="zapret-refresh">Обновить статус</button>
           </div>
         </div>
         <div class="card">
           <h2>Telegram Proxy</h2>
-          <p><span id="tg-dot" class="dot"></span> <span id="tg-state">…</span></p>
+          <p><span id="tg-dot" class="dot"></span> <span id="tg-state">—</span></p>
           <p class="muted" id="tg-endpoint"></p>
           <p class="muted small" id="tg-stats"></p>
           <label class="row">
             <input type="checkbox" id="tg-enabled" /> включён
           </label>
           <div class="row">
-            <button id="tg-copy">Скопировать ссылку</button>
-            <button id="tg-open">Открыть в Telegram</button>
+            <button id="tg-copy" class="btn-ghost">Скопировать ссылку</button>
+            <button id="tg-open" class="btn-ghost">Открыть в Telegram</button>
           </div>
         </div>
       </div>
@@ -91,24 +93,24 @@ app.innerHTML = `
       </div>
       <p class="muted small">Смена стратегии/опций требует пересоздания службы (UAC один раз на действие).</p>
       <div class="row">
-        <button id="zapret-apply">Применить и перезапустить службу</button>
-        <button id="zapret-remove">Удалить службу</button>
-        <button id="diag-run">Диагностика</button>
+                    <button id="zapret-apply" class="btn-primary">Применить и перезапустить службу</button>
+            <button id="zapret-remove" class="btn-danger">Удалить службу</button>
+            <button id="diag-run" class="btn-ghost">Диагностика</button>
       </div>
       <ul id="diag-list" class="diag"></ul>
 
       <div class="card" id="zapret-component">
         <h2>Компонент Zapret</h2>
-        <p class="muted small" id="zc-versions">…</p>
+        <p class="muted small" id="zc-versions">—</p>
         <p class="muted small" id="zc-status"></p>
         <div class="row">
-          <button id="zc-check">Проверить обновления</button>
-          <button id="zc-apply" hidden>Обновить</button>
-          <button id="zc-rollback" hidden>Откатить на предыдущую версию</button>
+          <button id="zc-check" class="btn-ghost">Проверить обновления</button>
+          <button id="zc-apply" class="btn-primary" hidden>Обновить</button>
+          <button id="zc-rollback" class="btn-ghost" hidden>Откатить на предыдущую версию</button>
         </div>
         <div class="row">
-          <button id="zc-ipset">Обновить IPSet</button>
-          <button id="zc-hosts">Проверить hosts</button>
+          <button id="zc-ipset" class="btn-ghost">Обновить IPSet</button>
+          <button id="zc-hosts" class="btn-ghost">Проверить hosts</button>
         </div>
         <p class="muted small" id="zc-progress"></p>
       </div>
@@ -122,8 +124,8 @@ app.innerHTML = `
         <label class="row">Секрет
           <span class="row-inline">
             <input id="tg-secret" type="password" />
-            <button id="tg-secret-show" type="button">Показать</button>
-            <button id="tg-secret-gen" type="button">Сгенерировать новый</button>
+            <button id="tg-secret-show" type="button" class="btn-ghost">Показать</button>
+            <button id="tg-secret-gen" type="button" class="btn-ghost">Сгенерировать новый</button>
           </span>
         </label>
         <label class="row">Размер пула <input id="tg-pool" type="number" min="0" max="32" /></label>
@@ -150,7 +152,7 @@ app.innerHTML = `
         </label>
       </details>
       <div class="row">
-        <button id="tg-save">Сохранить настройки</button>
+        <button id="tg-save" class="btn-primary">Сохранить настройки</button>
       </div>
       <p class="muted small" id="tg-stats-full"></p>
     </section>
@@ -159,8 +161,8 @@ app.innerHTML = `
       <h2>Журналы</h2>
       <pre id="logs" class="logs"></pre>
       <div class="row">
-        <button id="logs-refresh">Обновить</button>
-        <button id="logs-export">Экспорт</button>
+        <button id="logs-refresh" class="btn-ghost">Обновить</button>
+        <button id="logs-export" class="btn-ghost">Экспорт</button>
       </div>
     </section>
 
@@ -170,7 +172,7 @@ app.innerHTML = `
       <label class="row"><input type="checkbox" id="set-zapret-start" /> Запускать службу zapret при старте</label>
       <label class="row"><input type="checkbox" id="set-stop-zapret" /> Останавливать службу zapret при выходе</label>
       <label class="row"><input type="checkbox" id="set-check-updates" /> Проверять обновления при старте</label>
-      <div class="row"><button id="settings-save">Сохранить</button></div>
+      <div class="row">        <button id="settings-save" class="btn-primary">Сохранить</button></div>
       <p class="muted small" id="settings-info"></p>
     </section>
   </main>
@@ -201,19 +203,24 @@ async function refresh() {
 
     const zapretDot = el("#zapret-dot");
     zapretDot.className = "dot " + (d.zapret.service_state === "running" ? "on" : d.zapret.service_state === "error" ? "err" : "");
-    el("#zapret-state").textContent =
+    const zapretStateEl = el<HTMLElement>("#zapret-state");
+    const zapretState =
       d.zapret.service_state === "running" ? "служба запущена" : d.zapret.service_state === "stopped" ? "служба остановлена" : d.zapret.service_state === "not_installed" ? "служба не установлена" : "ошибка";
+    zapretStateEl.textContent = zapretState;
+    zapretStateEl.className = "status-text " + (d.zapret.service_state === "running" ? "is-on" : d.zapret.service_state === "error" ? "is-err" : "is-off");
     el("#zapret-detail").textContent = d.zapret.detail;
     el("#zapret-strategy").textContent = d.zapret.strategy_id ? `стратегия: ${d.zapret.strategy_id}` : "стратегия не выбрана";
 
     el("#tg-dot").className = "dot " + (d.tg.running ? "on" : "");
-    el("#tg-state").textContent = d.tg.running ? "работает" : "выключен";
+    const tgStateEl = el<HTMLElement>("#tg-state");
+    tgStateEl.textContent = d.tg.running ? "работает" : "выключен";
+    tgStateEl.className = "status-text " + (d.tg.running ? "is-on" : "is-off");
     el("#tg-endpoint").textContent = `${d.tg.host}:${d.tg.port}`;
     el("#tg-stats").textContent = d.tg.stats_summary ?? "";
     el<HTMLInputElement>("#tg-enabled").checked = d.tg.running;
 
     el("#platform").textContent = `платформа: ${d.platform}`;
-    el("#versions").textContent = `NODUS ${d.app_version} · zapret-ассеты: ${d.zapret_assets_version ?? "неизвестно"}`;
+    el("#versions").textContent = `NODUS ${d.app_version}, zapret ${d.zapret_assets_version ?? "неизвестно"}`;
     el<HTMLInputElement>("#autostart").checked = d.config.autostart;
 
     el("#zapret-platform-note").textContent = d.features.windows_service
