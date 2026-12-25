@@ -16,7 +16,6 @@ app.innerHTML = `
       <button data-tab="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>Настройки</button>
     </nav>
     <div class="topbar-spacer"></div>
-    <span class="topbar-meta">v0.1.2</span>
   </header>
 
   <main>
@@ -24,175 +23,200 @@ app.innerHTML = `
       <div class="cards">
         <div class="card">
           <h2>Zapret <span class="hint">(YouTube / Discord)</span></h2>
-          <p><span id="zapret-dot" class="dot"></span> <span id="zapret-state">—</span></p>
+          <p class="status-row"><span id="zapret-dot" class="dot"></span> <span id="zapret-state">—</span></p>
           <p class="muted" id="zapret-detail"></p>
           <p class="muted small" id="zapret-strategy"></p>
-          <div class="row">
+          <div class="row card-actions">
             <button id="zapret-toggle" class="btn-ghost">Вкл / выкл</button>
             <button id="zapret-refresh">Обновить статус</button>
           </div>
         </div>
         <div class="card">
           <h2>Telegram Proxy</h2>
-          <p><span id="tg-dot" class="dot"></span> <span id="tg-state">—</span></p>
+          <p class="status-row"><span id="tg-dot" class="dot"></span> <span id="tg-state">—</span> <label class="check"><input type="checkbox" id="tg-enabled" /> включён</label></p>
           <p class="muted" id="tg-endpoint"></p>
           <p class="muted small" id="tg-stats"></p>
-          <label class="row">
-            <input type="checkbox" id="tg-enabled" /> включён
-          </label>
-          <div class="row">
+          <div class="row card-actions">
             <button id="tg-copy" class="btn-ghost">Скопировать ссылку</button>
             <button id="tg-open" class="btn-ghost">Открыть в Telegram</button>
           </div>
         </div>
       </div>
-      <div class="card">
-        <h2>Общее</h2>
-        <label class="row"><input type="checkbox" id="autostart" /> Автозапуск приложения</label>
-        <p class="muted small" id="platform"></p>
-        <p class="muted small" id="versions"></p>
+      <div class="meta-strip">
+        <span class="muted small" id="platform"></span>
+        <span class="muted small" id="versions"></span>
       </div>
     </section>
 
     <section data-view="zapret" hidden>
-      <h2>Zapret</h2>
-      <p class="muted" id="zapret-platform-note"></p>
-      <label class="row">Стратегия
-        <select id="strategy-select"></select>
-      </label>
-      <div class="grid2">
-        <label class="row">Game Filter
-          <select id="game-filter-mode">
-            <option value="disabled">disabled</option>
-            <option value="all">all (TCP + UDP)</option>
-            <option value="tcp">tcp</option>
-            <option value="udp">udp</option>
-          </select>
-        </label>
-        <label class="row">IPSet Filter
-          <select id="ipset-mode">
-            <option value="loaded">loaded</option>
-            <option value="none">none</option>
-            <option value="any">any</option>
-          </select>
-        </label>
-        <label class="row">TCP диапазон
-          <input id="game-tcp-range" type="text" placeholder="1024-65535" />
-        </label>
-        <label class="row">UDP диапазон
-          <input id="game-udp-range" type="text" placeholder="1024-65535" />
-        </label>
-        <label class="row">YouTube WS
-          <select id="youtube-ws-mode">
-            <option value="ws-disorder">ws-disorder</option>
-            <option value="disabled">disabled</option>
-            <option value="ws-fake">ws-fake</option>
-            <option value="ws-disorder2">ws-disorder2</option>
-          </select>
-        </label>
+      <div class="view-head"><h2>Zapret</h2></div>
+      <div class="card">
+        <p class="muted small" id="zapret-platform-note"></p>
+        <label class="field">Стратегия <select id="strategy-select"></select></label>
+        <div class="grid2">
+          <label class="field">Game Filter
+            <select id="game-filter-mode">
+              <option value="disabled">disabled</option>
+              <option value="all">all (TCP + UDP)</option>
+              <option value="tcp">tcp</option>
+              <option value="udp">udp</option>
+            </select>
+          </label>
+          <label class="field">IPSet Filter
+            <select id="ipset-mode">
+              <option value="loaded">loaded</option>
+              <option value="none">none</option>
+              <option value="any">any</option>
+            </select>
+          </label>
+          <label class="field">TCP диапазон
+            <input id="game-tcp-range" type="text" placeholder="1024-65535" />
+          </label>
+          <label class="field">UDP диапазон
+            <input id="game-udp-range" type="text" placeholder="1024-65535" />
+          </label>
+          <label class="field">YouTube WS
+            <select id="youtube-ws-mode">
+              <option value="ws-disorder">ws-disorder</option>
+              <option value="disabled">disabled</option>
+              <option value="ws-fake">ws-fake</option>
+              <option value="ws-disorder2">ws-disorder2</option>
+            </select>
+          </label>
+          <p class="muted small">Смена стратегии/опций требует пересоздания службы (UAC один раз на действие).</p>
+        </div>
+        <div class="row card-actions zapret-actions">
+          <button id="zapret-remove" class="btn-danger">Удалить службу</button>
+          <button id="zapret-apply" class="btn-primary">Применить и перезапустить службу</button>
+        </div>
       </div>
-      <p class="muted small">Смена стратегии/опций требует пересоздания службы (UAC один раз на действие).</p>
-      <div class="row">
-                    <button id="zapret-apply" class="btn-primary">Применить и перезапустить службу</button>
-            <button id="zapret-remove" class="btn-danger">Удалить службу</button>
-            <button id="diag-run" class="btn-ghost">Диагностика</button>
-      </div>
-      <ul id="diag-list" class="diag"></ul>
-
       <div class="card" id="zapret-component">
-        <h2>Компонент Zapret</h2>
+        <div class="card-head">
+          <h2>Компонент Zapret</h2>
+          <button id="zc-open-dir" class="btn-ghost">Открыть папку zapret</button>
+        </div>
         <p class="muted small" id="zc-versions">—</p>
+        <p class="muted small path" id="zc-current-dir"></p>
         <p class="muted small" id="zc-status"></p>
-        <p class="muted small" style="font-family: ui-monospace, monospace; word-break: break-all;" id="zc-current-dir"></p>
-        <div class="row">
-          <button id="zc-open-dir">Открыть папку zapret</button>
-        </div>
-        <div class="row">
+        <p class="muted small progress-line" id="zc-progress"></p>
+        <div class="row component-actions">
           <button id="zc-check" class="btn-ghost">Проверить обновления</button>
-          <button id="zc-apply" class="btn-primary" hidden>Обновить</button>
           <button id="zc-rollback" class="btn-ghost" hidden>Откатить на предыдущую версию</button>
+          <button id="zc-apply" class="btn-primary" hidden>Обновить</button>
         </div>
-        <div class="row">
+        <div class="row component-secondary">
           <button id="zc-ipset" class="btn-ghost">Обновить IPSet</button>
           <button id="zc-hosts" class="btn-ghost">Проверить hosts</button>
         </div>
-        <p class="muted small" id="zc-progress"></p>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>Диагностика</h2>
+          <button id="diag-run" class="btn-ghost">Диагностика</button>
+        </div>
+        <ul id="diag-list" class="diag"></ul>
       </div>
     </section>
 
     <section data-view="telegram" hidden>
-      <h2>Telegram Proxy</h2>
-      <div class="grid2">
-        <label class="row">Хост <input id="tg-host" type="text" /></label>
-        <label class="row">Порт <input id="tg-port" type="number" min="1" max="65535" /></label>
-        <label class="row">Секрет
+      <div class="view-head"><h2>Telegram Proxy</h2></div>
+      <div class="card">
+        <div class="host-port-row">
+          <label class="field">Хост <input id="tg-host" type="text" /></label>
+          <label class="field">Порт <input id="tg-port" type="number" min="1" max="65535" /></label>
+        </div>
+        <label class="field">Секрет
           <span class="row-inline">
             <input id="tg-secret" type="password" />
             <button id="tg-secret-show" type="button" class="btn-ghost">Показать</button>
             <button id="tg-secret-gen" type="button" class="btn-ghost">Сгенерировать новый</button>
           </span>
         </label>
-        <label class="row">Размер пула <input id="tg-pool" type="number" min="0" max="32" /></label>
+        <label class="field field-narrow">Размер пула <input id="tg-pool" type="number" min="0" max="32" /></label>
+        <p class="muted small path" id="tg-link-preview"></p>
       </div>
-      <p class="muted small" id="tg-link-preview"></p>
       <details>
         <summary>Расширенные</summary>
-        <div class="grid2">
-          <label class="row"><input type="checkbox" id="tg-cf" /> CF-proxy fallback</label>
-          <label class="row"><input type="checkbox" id="tg-h2" /> H2 для медиа</label>
-          <label class="row"><input type="checkbox" id="tg-insecure" /> Не-безопасный режим (порт 80)</label>
-          <label class="row"><input type="checkbox" id="tg-testdc" /> force-test-dc</label>
-          <label class="row"><input type="checkbox" id="tg-pp" /> PROXY protocol</label>
-          <label class="row">Fake TLS домен <input id="tg-faketls" type="text" placeholder="example.com" /></label>
+        <div class="check-grid">
+          <label class="check"><input type="checkbox" id="tg-cf" /> CF-proxy fallback</label>
+          <label class="check"><input type="checkbox" id="tg-h2" /> H2 для медиа</label>
+          <label class="check"><input type="checkbox" id="tg-insecure" /> Не-безопасный режим (порт 80)</label>
+          <label class="check"><input type="checkbox" id="tg-testdc" /> force-test-dc</label>
+          <label class="check"><input type="checkbox" id="tg-pp" /> PROXY protocol</label>
+          <label class="field">Fake TLS домен <input id="tg-faketls" type="text" placeholder="example.com" /></label>
         </div>
-        <label class="row">DC-редиректы (строки DC:IP)
+        <label class="field">DC-редиректы (строки DC:IP)
           <textarea id="tg-dc-redirects" rows="3" placeholder="2:149.154.167.220"></textarea>
         </label>
-        <label class="row">CF-proxy домены пользователя
-          <textarea id="tg-cf-domains" rows="2"></textarea>
-        </label>
-        <label class="row">CF-воркеры
-          <textarea id="tg-cf-workers" rows="2"></textarea>
-        </label>
+        <div class="grid2">
+          <label class="field">CF-proxy домены пользователя
+            <textarea id="tg-cf-domains" rows="2"></textarea>
+          </label>
+          <label class="field">CF-воркеры
+            <textarea id="tg-cf-workers" rows="2"></textarea>
+          </label>
+        </div>
       </details>
-      <div class="row">
+      <div class="row section-actions">
+        <p class="muted small" id="tg-stats-full"></p>
         <button id="tg-save" class="btn-primary">Сохранить настройки</button>
       </div>
-      <p class="muted small" id="tg-stats-full"></p>
     </section>
 
     <section data-view="logs" hidden>
-      <h2>Журналы</h2>
-      <pre id="logs" class="logs"></pre>
-      <div class="row">
-        <button id="logs-refresh" class="btn-ghost">Обновить</button>
-        <button id="logs-export" class="btn-ghost">Экспорт</button>
+      <div class="view-head">
+        <h2>Журналы</h2>
+        <div class="row">
+          <button id="logs-refresh" class="btn-ghost">Обновить</button>
+          <button id="logs-export" class="btn-ghost">Экспорт</button>
+        </div>
       </div>
+      <pre id="logs" class="logs"></pre>
     </section>
 
     <section data-view="settings" hidden>
-      <h2>Настройки</h2>
-      <label class="row"><input type="checkbox" id="set-tg-start" /> Запускать TG-прокси при старте</label>
-      <label class="row"><input type="checkbox" id="set-zapret-start" /> Запускать службу zapret при старте</label>
-      <label class="row"><input type="checkbox" id="set-stop-zapret" /> Останавливать службу zapret при выходе</label>
-      <label class="row"><input type="checkbox" id="set-check-updates" /> Проверять обновления при старте</label>
-      <label class="row">Источник обновлений zapret
-        <select id="set-update-source">
-          <option value="upstream-direct">Напрямую с upstream (экспертный)</option>
-          <option value="signed">Подписанный манифест NODUS</option>
-        </select>
-      </label>
-      <div class="row"><button id="settings-save" class="btn-primary">Сохранить</button><button id="app-update-check">Проверить обновления приложения</button></div>
-      <p class="muted small" id="settings-info"></p>
+      <div class="view-head"><h2>Настройки</h2></div>
+      <div class="settings-grid">
+        <div class="card">
+          <h2>Запуск</h2>
+          <div class="check-list">
+            <label class="check"><input type="checkbox" id="autostart" /> Автозапуск приложения</label>
+            <label class="check"><input type="checkbox" id="set-tg-start" /> Запускать TG-прокси при старте</label>
+            <label class="check"><input type="checkbox" id="set-zapret-start" /> Запускать службу zapret при старте</label>
+            <label class="check"><input type="checkbox" id="set-stop-zapret" /> Останавливать службу zapret при выходе</label>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Обновления</h2>
+          <label class="check"><input type="checkbox" id="set-check-updates" /> Проверять обновления при старте</label>
+          <label class="field">Источник обновлений zapret
+            <select id="set-update-source">
+              <option value="upstream-direct">Напрямую с upstream (экспертный)</option>
+              <option value="signed">Подписанный манифест NODUS</option>
+            </select>
+          </label>
+          <div class="row card-actions">
+            <button id="app-update-check" class="btn-ghost">Проверить обновления приложения</button>
+          </div>
+        </div>
+      </div>
+      <div class="row section-actions">
+        <p class="muted small" id="settings-info"></p>
+        <button id="settings-save" class="btn-primary">Сохранить</button>
+      </div>
     </section>
   </main>
 
-  <footer id="statusbar" class="statusbar">готов</footer>
+  <footer id="statusbar" class="statusbar">
+    <span id="statusbar-text">готов</span>
+    <span id="statusbar-versions" class="statusbar-versions"></span>
+  </footer>
 `;
 
 const statusbar = document.querySelector<HTMLElement>("#statusbar")!;
+const statusbarText = document.querySelector<HTMLElement>("#statusbar-text")!;
 function setStatus(text: string) {
-  statusbar.textContent = text;
+  statusbarText.textContent = text;
 }
 
 let current: Dashboard | null = null;
@@ -232,6 +256,8 @@ async function refresh() {
 
     el("#platform").textContent = `платформа: ${d.platform}`;
     el("#versions").textContent = `NODUS ${d.app_version}, zapret ${d.zapret_assets_version ?? "неизвестно"}`;
+    const sbv = document.querySelector<HTMLElement>("#statusbar-versions");
+    if (sbv) sbv.textContent = `NODUS ${d.app_version} · zapret ${d.zapret_assets_version ?? "—"}`;
     el<HTMLInputElement>("#autostart").checked = d.config.autostart;
 
     el("#zapret-platform-note").textContent = d.features.windows_service
@@ -260,6 +286,7 @@ async function refresh() {
     el<HTMLTextAreaElement>("#tg-cf-domains").value = d.config.tg.cfproxy_user_domains.join("\n");
     el<HTMLTextAreaElement>("#tg-cf-workers").value = d.config.tg.cfproxy_worker_domains.join("\n");
     el("#tg-link-preview").textContent = d.tg.link;
+    el("#tg-link-preview").title = d.tg.link;
 
     // настройки
     el<HTMLInputElement>("#set-tg-start").checked = d.config.tg_enabled_on_start;
@@ -410,6 +437,7 @@ async function refreshComponent() {
       ? `Zapret (Windows): ${cur.version} (${cur.source === "bundled" ? "встроенная" : "загружено"})`
       : "Zapret (Windows): встроенная (2.0.0)";
     el("#zc-current-dir").textContent = info.current_dir ? `Каталог: ${info.current_dir}` : "";
+    if (info.current_dir) el("#zc-current-dir").title = el("#zc-current-dir").textContent;
     el<HTMLButtonElement>("#zc-rollback").hidden = !prev;
     if (prev) {
       el("#zc-status").textContent = `Предыдущая версия: ${prev.version}`;
