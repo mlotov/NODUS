@@ -69,8 +69,6 @@ pub struct AppConfig {
     #[serde(default)]
     pub autostart: bool,
     /// Режим обновления zapret: notify | download-prompt | auto.
-    #[serde(default = "default_update_mode")]
-    pub zapret_update_mode: String,
     /// Проверять обновления zapret при старте (не чаще раза в 24 ч).
     #[serde(default = "default_true")]
     pub zapret_check_on_start: bool,
@@ -81,9 +79,6 @@ pub struct AppConfig {
     pub zapret_last_checked_at: Option<String>,
 }
 
-fn default_update_mode() -> String {
-    "notify".into()
-}
 fn default_update_source() -> String {
     "upstream-direct".into()
 }
@@ -168,7 +163,6 @@ impl Default for AppConfig {
             stop_zapret_on_exit: false,
             check_updates_on_start: true,
             autostart: false,
-            zapret_update_mode: default_update_mode(),
             zapret_check_on_start: true,
             zapret_update_source: default_update_source(),
             zapret_last_checked_at: None,
@@ -240,9 +234,23 @@ fn push_log_arc(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
 
 static LOG_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Ротация лог-файла при превышении лимита: переименовать в .1 (один бэкап).
+pub fn rotate_log_if_needed(path: &std::path::Path, max_bytes: u64) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() >= max_bytes {
+            let rotated = path.with_extension("log.1");
+            let _ = std::fs::remove_file(&rotated);
+            let _ = std::fs::rename(path, &rotated);
+        }
+    }
+}
+
 fn append_log_file(line: &str) {
     if let Ok(guard) = LOG_FILE.lock() {
         if let Some(path) = guard.as_ref() {
+            rotate_log_if_needed(path, LOG_MAX_BYTES);
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
                 use std::io::Write;
                 let _ = writeln!(f, "{line}");
@@ -1188,6 +1196,7 @@ fn update_app_settings(
     zapret_enabled_on_start: Option<bool>,
     stop_zapret_on_exit: Option<bool>,
     check_updates_on_start: Option<bool>,
+    zapret_update_source: Option<String>,
 ) -> Result<(), String> {
     {
         let mut cfg = state.config.lock().unwrap();
@@ -1202,6 +1211,11 @@ fn update_app_settings(
         }
         if let Some(v) = check_updates_on_start {
             cfg.check_updates_on_start = v;
+        }
+        if let Some(v) = zapret_update_source {
+            if v == "signed" || v == "upstream-direct" {
+                cfg.zapret_update_source = v;
+            }
         }
     }
     state.save();
@@ -1281,12 +1295,32 @@ fn zapret_remove_service(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 fn zapret_start_service() -> Result<(), String> {
-    run_helper(&["start-service".to_string()])
+    #[cfg(windows)]
+    {
+        let status = hidden(Command::new("sc")).args(["start", SERVICE_NAME]).status();
+        match status {
+            Ok(s) if s.success() => Ok(()),
+            Ok(_) => Err("не удалось запустить службу (возможно, нужны права администратора)".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    #[cfg(not(windows))]
+    { Err("только на Windows".into()) }
 }
 
 #[tauri::command]
 fn zapret_stop_service() -> Result<(), String> {
-    run_helper(&["stop-service".to_string()])
+    #[cfg(windows)]
+    {
+        let status = hidden(Command::new("sc")).args(["stop", SERVICE_NAME]).status();
+        match status {
+            Ok(s) if s.success() => Ok(()),
+            Ok(_) => Err("не удалось остановить службу (возможно, нужны права администратора)".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    #[cfg(not(windows))]
+    { Err("только на Windows".into()) }
 }
 
 #[tauri::command]
@@ -1480,6 +1514,11 @@ fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<(), String
 }
 
 #[tauri::command]
+fn restart_app(app: AppHandle) {
+    app.restart();
+}
+
+#[tauri::command]
 fn open_tg_link(state: State<'_, AppState>) -> Result<(), String> {
     let link = {
         let cfg = state.config.lock().unwrap();
@@ -1650,7 +1689,8 @@ pub fn run() {
             get_logs,
             export_logs,
             open_tg_link,
-            open_zapret_dir
+            open_zapret_dir,
+            restart_app
         ])
         .setup(|app| {
             #[cfg(windows)]
@@ -1681,6 +1721,46 @@ pub fn run() {
                 let _ = cfg.save_to(&path);
             }
 
+            // фоновая проверка обновлений zapret (не чаще раза в 24 ч)
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let st = app_handle.state::<AppState>();
+                let (enabled, last, mode) = {
+                    let c = st.config.lock().unwrap();
+                    (c.zapret_check_on_start, c.zapret_last_checked_at.clone(), zapret::channel::SourceMode::parse(&c.zapret_update_source))
+                };
+                if !enabled {
+                    return;
+                }
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let last_secs = last
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix("unix:"))
+                    .and_then(|x| x.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if now.saturating_sub(last_secs) < 24 * 3600 {
+                    return;
+                }
+                let app_version = env!("CARGO_PKG_VERSION").to_string();
+                let res = zapret::update::check(mode, &app_version).await;
+                {
+                    let mut c = st.config.lock().unwrap();
+                    c.zapret_last_checked_at = Some(res.checked_at.clone());
+                }
+                st.save();
+                if res.update_available {
+                    if let Some(av) = &res.available_version {
+                        st.push_log(format!("[zapret] доступно обновление: {av}"));
+                    }
+                }
+                if let Some(r) = &res.reason {
+                    st.push_log(format!("[zapret] проверка обновлений: {r}"));
+                }
+            });
+
             // трей
             let open_item = MenuItem::with_id(app, "open", "Открыть NODUS", true, None::<&str>)?;
             let tg_item = MenuItem::with_id(app, "tg_toggle", "Telegram Proxy: вкл/выкл", true, None::<&str>)?;
@@ -1708,9 +1788,9 @@ pub fn run() {
                         let st = app.state::<AppState>();
                         let status = zapret_status_impl();
                         let res = if status.service_state == "running" {
-                            run_helper(&["stop-service".to_string()])
+                            hidden(Command::new("sc")).args(["stop", SERVICE_NAME]).status().map(|s| if s.success() { Ok(()) } else { Err("sc stop failed".into()) }).unwrap_or_else(|e| Err(e.to_string()))
                         } else {
-                            run_helper(&["start-service".to_string()])
+                            hidden(Command::new("sc")).args(["start", SERVICE_NAME]).status().map(|s| if s.success() { Ok(()) } else { Err("sc start failed".into()) }).unwrap_or_else(|e| Err(e.to_string()))
                         };
                         if let Err(e) = res {
                             st.push_log(format!("[zapret] трей: {e}"));
@@ -1760,7 +1840,7 @@ pub fn run() {
             if zapret_on {
                 let status = zapret_status_impl();
                 if status.service_state == "stopped" {
-                    let _ = run_helper(&["start-service".to_string()]);
+                    let _ = hidden(Command::new("sc")).args(["start", SERVICE_NAME]).status();
                 }
             }
 
@@ -1796,4 +1876,38 @@ pub fn run() {
             }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod log_rotation_tests {
+    use super::rotate_log_if_needed;
+    use std::fs;
+
+    #[test]
+    fn rotates_when_over_limit() {
+        let dir = std::env::temp_dir().join("nodus-logrot-test");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("nodus.log");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(dir.join("nodus.log.1"));
+        // write > 100 bytes
+        fs::write(&path, vec![b'x'; 200]).unwrap();
+        rotate_log_if_needed(&path, 100);
+        assert!(!path.exists());
+        assert!(dir.join("nodus.log.1").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_rotate_under_limit() {
+        let dir = std::env::temp_dir().join("nodus-logrot-test2");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("nodus.log");
+        let _ = fs::remove_file(&path);
+        fs::write(&path, b"small").unwrap();
+        rotate_log_if_needed(&path, 100);
+        assert!(path.exists());
+        assert!(!dir.join("nodus.log.1").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

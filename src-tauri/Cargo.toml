@@ -2,6 +2,7 @@
 name = "nodus"
 version = "0.1.1"
 edition = "2021"
+rust-version = "1.88"
 description = "NODUS — Zapret + Telegram proxy in one lightweight desktop app"
 license = "MIT"
 

@@ -274,7 +274,20 @@ fn install_service(
     // Останавливаем и удаляем прежнюю службу.
     let _ = run_quiet(Command::new("sc").args(["stop", SERVICE_NAME]));
     let _ = run_quiet(Command::new("sc").args(["delete", SERVICE_NAME]));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    // Дожидаемся исчезновения службы (до 5 с), чтобы sc create не падал
+    // с «service already exists».
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let gone = Command::new("sc")
+            .args(["query", SERVICE_NAME])
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true);
+        if gone {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 
     // binPath: "C:\...\bin\winws2.exe" --chdir <args>
     // ВАЖНО: winws2 принимает `--chdir[=path]` — путь только через `=`, а без

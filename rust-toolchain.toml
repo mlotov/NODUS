@@ -1,0 +1,3 @@
+[toolchain]
+channel = "stable"
+# Minimum supported Rust version: 1.88 (icu 2.4 lockfile)

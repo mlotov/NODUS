@@ -2,53 +2,35 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, "fix/*"]
   pull_request:
 
 jobs:
-  rust:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
+  test:
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build tg-core
-        run: cargo build --manifest-path crates/tg-core/Cargo.toml
+        with:
+          toolchain: 1.88.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install deps
+        run: npm ci
+        working-directory: nodus
+      - name: Build helper
+        run: cargo build --release --manifest-path helper/Cargo.toml
+        working-directory: nodus/src-tauri
       - name: Test tg-core
-        run: cargo test --manifest-path crates/tg-core/Cargo.toml
-      - name: Check src-tauri
-        if: matrix.os != 'ubuntu-latest'
-        run: cargo check --manifest-path src-tauri/Cargo.toml
-      - name: Check helper (Windows)
-        if: matrix.os == 'windows-latest'
-        run: cargo build --manifest-path src-tauri/helper/Cargo.toml
-
-  frontend:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - run: npm ci
-      - run: npm run build
-
-  tauri-build:
-    needs: [rust, frontend]
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - uses: dtolnay/rust-toolchain@stable
-      - run: npm ci
-      - name: Build Tauri app
-        run: npm run tauri build
+        run: cargo test --manifest-path crates/tg-core/Cargo.toml --locked
+        working-directory: nodus
+      - name: Test src-tauri lib
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
+        working-directory: nodus
+      - name: Test helper
+        run: cargo test --manifest-path helper/Cargo.toml --locked
+        working-directory: nodus/src-tauri
+      - name: Typecheck + build
+        run: npm run build
+        working-directory: nodus

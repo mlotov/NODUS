@@ -55,6 +55,7 @@ export interface AppConfig {
   zapret_enabled_on_start: boolean;
   stop_zapret_on_exit: boolean;
   check_updates_on_start: boolean;
+  zapret_update_source: string;
   autostart: boolean;
 }
 
@@ -139,4 +140,5 @@ export const api = {
   exportLogs: (path: string) => invoke<void>("export_logs", { path }),
   openTgLink: () => invoke<void>("open_tg_link"),
   openZapretDir: () => invoke<string>("open_zapret_dir"),
+  restartApp: () => invoke<void>("restart_app"),
 };

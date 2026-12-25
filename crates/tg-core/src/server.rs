@@ -205,7 +205,7 @@ pub async fn serve(config: ProxyConfig, log: Arc<dyn LogSink>) -> Result<ProxyHa
         log: log.clone(),
         stats: stats.clone(),
         pool: Arc::new(WsPool::new()),
-        balancer: Arc::new(Balancer::new()),
+        balancer: Arc::new(Balancer::with_domains(&config.cfproxy_user_domains)),
         cf_ws: CfWsState::new(),
         replay: StdMutex::new(ReplayCache::new(REPLAY_WINDOW, REPLAY_CACHE_SIZE)),
         appdata_profile: StdMutex::new(AppdataProfile::default()),
@@ -226,6 +226,15 @@ pub async fn serve(config: ProxyConfig, log: Arc<dyn LogSink>) -> Result<ProxyHa
         let (flag_tx, mut flag_rx) = tokio::sync::watch::channel(false);
         let ctx3 = ctx.clone();
         tokio::spawn(async move {
+            // первый refresh сразу при старте
+            let pool = crate::cf_domains::fetch_cfproxy_domains().await;
+            if !pool.is_empty() {
+                ctx3.balancer.update_domains_list(pool.clone());
+                ctx3.log.log(
+                    LogLevel::Info,
+                    format!("CF proxy domain pool updated from GitHub ({} domains)", pool.len()),
+                );
+            }
             loop {
                 tokio::select! {
                     changed = flag_rx.changed() => {
@@ -249,6 +258,24 @@ pub async fn serve(config: ProxyConfig, log: Arc<dyn LogSink>) -> Result<ProxyHa
     } else {
         None
     };
+
+    // warmup WS-пула: заполнить для DC из dc_redirects в фоне, без блокировки старта.
+    if config.pool_size > 0 && !config.dc_redirects.is_empty() {
+        let ctx_w = ctx.clone();
+        tokio::spawn(async move {
+            for (dc, ip) in ctx_w.config.dc_redirects.clone() {
+                for is_media in [false, true] {
+                    ctx_w.pool.refill(
+                        crate::pool::PoolKey { dc, is_media, is_test_dc: false },
+                        ip.clone(),
+                        ctx_w.config.clone(),
+                        ctx_w.stats.clone(),
+                        ctx_w.log.clone(),
+                    ).await;
+                }
+            }
+        });
+    }
 
     Ok(ProxyHandle {
         config,

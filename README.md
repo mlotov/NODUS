@@ -13,7 +13,7 @@ Desktop app for Windows: Zapret (YouTube/Discord) + Telegram MTProto proxy in on
 ### Prerequisites
 
 - Node.js 20+
-- Rust (stable, `x86_64-pc-windows-msvc` toolchain)
+- Rust 1.88+ (stable, `x86_64-pc-windows-msvc` toolchain; lockfile uses icu 2.4)
 - MSVC Build Tools (link.exe)
 - WebView2 runtime (included in Windows 11)
 

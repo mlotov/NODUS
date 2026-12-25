@@ -174,7 +174,13 @@ app.innerHTML = `
       <label class="row"><input type="checkbox" id="set-zapret-start" /> Запускать службу zapret при старте</label>
       <label class="row"><input type="checkbox" id="set-stop-zapret" /> Останавливать службу zapret при выходе</label>
       <label class="row"><input type="checkbox" id="set-check-updates" /> Проверять обновления при старте</label>
-      <div class="row"><button id="settings-save">Сохранить</button></div>
+      <label class="row">Источник обновлений zapret
+        <select id="set-update-source">
+          <option value="upstream-direct">Напрямую с upstream (экспертный)</option>
+          <option value="signed">Подписанный манифест NODUS</option>
+        </select>
+      </label>
+      <div class="row"><button id="settings-save">Сохранить</button><button id="app-update-check">Проверить обновления приложения</button></div>
       <p class="muted small" id="settings-info"></p>
     </section>
   </main>
@@ -189,6 +195,7 @@ function setStatus(text: string) {
 
 let current: Dashboard | null = null;
 let strategies: StrategyInfo[] = [];
+let appUpdateChecked = false;
 
 function el<T extends HTMLElement>(sel: string): T {
   return document.querySelector<T>(sel)!;
@@ -252,18 +259,13 @@ async function refresh() {
     el<HTMLInputElement>("#set-zapret-start").checked = d.config.zapret_enabled_on_start;
     el<HTMLInputElement>("#set-stop-zapret").checked = d.config.stop_zapret_on_exit;
     el<HTMLInputElement>("#set-check-updates").checked = d.config.check_updates_on_start;
+    el<HTMLSelectElement>("#set-update-source").value = d.config.zapret_update_source;
 
     setStatus("обновлено");
     await loadStrategies();
-    if (d.config.check_updates_on_start) {
-      void (async () => {
-        try {
-          const upd = await check();
-          if (upd) setStatus(`доступно обновление ${upd.version}`);
-        } catch {
-          /* ignore */
-        }
-      })();
+    if (d.config.check_updates_on_start && !appUpdateChecked) {
+      appUpdateChecked = true;
+      void checkAppUpdate(false);
     }
   } catch (e) {
     setStatus(`ошибка: ${String(e)}`);
@@ -529,6 +531,7 @@ el("#settings-save").addEventListener("click", async () => {
       zapretEnabledOnStart: el<HTMLInputElement>("#set-zapret-start").checked,
       stopZapretOnExit: el<HTMLInputElement>("#set-stop-zapret").checked,
       checkUpdatesOnStart: el<HTMLInputElement>("#set-check-updates").checked,
+      zapretUpdateSource: el<HTMLSelectElement>("#set-update-source").value,
     });
     setStatus("настройки сохранены");
   } catch (e) {
@@ -559,6 +562,33 @@ el("#logs-export").addEventListener("click", async () => {
     setStatus(String(e));
   }
 });
+
+async function checkAppUpdate(manual: boolean) {
+  try {
+    const upd = await check();
+    if (!upd) {
+      if (manual) setStatus("Приложение актуально");
+      return;
+    }
+    const ok = confirm(`Доступно обновление ${upd.version}\n\n${upd.body ?? ""}\n\nУстановить сейчас?`);
+    if (!ok) {
+      setStatus(`Доступно обновление ${upd.version}`);
+      return;
+    }
+    setStatus(`Скачивание ${upd.version}…`);
+    await upd.downloadAndInstall((e) => {
+      if (e.event === "Started") setStatus(`Скачивание ${upd.version}…`);
+      else if (e.event === "Progress") setStatus(`Установка ${upd.version}…`);
+      else if (e.event === "Finished") setStatus(`Установка завершена, перезапуск…`);
+    });
+    setStatus("Перезапуск приложения…");
+    await api.restartApp();
+  } catch (e) {
+    setStatus(`Обновление: ${String(e)}`);
+  }
+}
+
+el("#app-update-check").addEventListener("click", () => void checkAppUpdate(true));
 
 void refresh();
 void refreshComponent();
