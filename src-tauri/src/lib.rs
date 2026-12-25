@@ -1060,11 +1060,40 @@ fn open_tg_link(state: State<'_, AppState>) -> Result<(), String> {
     };
     #[cfg(windows)]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", &link])
-            .status()
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        // ShellExecuteW напрямую: `cmd /C start "" <url>` режет ссылку по `&`
+        // (Telegram получает обрезанный secret и отвечает «некорректная ссылка»).
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lpOperation: *const u16,
+                lpFile: *const u16,
+                lpParameters: *const u16,
+                lpDirectory: *const u16,
+                nShowCmd: i32,
+            ) -> *mut std::ffi::c_void;
+        }
+        let wide: Vec<u16> = link.encode_utf16().chain(std::iter::once(0)).collect();
+        let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        // ShellExecuteW возвращает значение > 32 при успехе.
+        if result as isize > 32 {
+            Ok(())
+        } else {
+            Err(format!(
+                "не удалось открыть ссылку в Telegram (ShellExecuteW вернул {})",
+                result as isize
+            ))
+        }
     }
     #[cfg(not(windows))]
     {
