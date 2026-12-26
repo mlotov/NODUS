@@ -42,10 +42,6 @@ app.innerHTML = `
           </div>
         </div>
       </div>
-      <div class="meta-strip">
-        <span class="muted small" id="platform"></span>
-        <span class="muted small" id="versions"></span>
-      </div>
     </section>
 
     <section data-view="zapret" hidden>
@@ -254,8 +250,6 @@ async function refresh() {
     el("#tg-stats").textContent = d.tg.stats_summary ?? "";
     el<HTMLInputElement>("#tg-enabled").checked = d.tg.running;
 
-    el("#platform").textContent = `платформа: ${d.platform}`;
-    el("#versions").textContent = `NODUS ${d.app_version}, zapret ${d.zapret_assets_version ?? "неизвестно"}`;
     const sbv = document.querySelector<HTMLElement>("#statusbar-versions");
     if (sbv) sbv.textContent = `NODUS ${d.app_version} · zapret ${d.zapret_assets_version ?? "—"}`;
     el<HTMLInputElement>("#autostart").checked = d.config.autostart;

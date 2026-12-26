@@ -40,8 +40,9 @@ pub fn validate_ipset(text: &str) -> Result<usize, String> {
     Ok(count)
 }
 
-/// Скачать и применить ipset в текущую версию. Возвращает число строк.
-pub async fn update_ipset() -> Result<usize, String> {
+/// Скачать и применить ipset в текущую версию с учётом режима фильтрации.
+/// Возвращает число строк.
+pub async fn update_ipset(mode: &str) -> Result<usize, String> {
     let client = reqwest::Client::builder()
         .use_rustls_tls()
         .timeout(std::time::Duration::from_secs(30))
@@ -60,13 +61,7 @@ pub async fn update_ipset() -> Result<usize, String> {
 
     let root = store::root_dir();
     let dir = store::current_dir(&root);
-    let lists = dir.join("lists");
-    let list_file = lists.join("ipset-all.txt");
-    let backup = lists.join("ipset-all.txt.backup");
-    if list_file.exists() {
-        let _ = std::fs::copy(&list_file, &backup);
-    }
-    std::fs::write(&list_file, &text).map_err(|e| e.to_string())?;
+    store::write_ipset_list(&dir, mode, &text)?;
     Ok(count)
 }
 

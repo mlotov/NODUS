@@ -5,32 +5,26 @@ on:
     branches: [main, "fix/*"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.88.0
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: actions/setup-node@v4
         with:
           node-version: 20
       - name: Install deps
         run: npm ci
-        working-directory: nodus
-      - name: Build helper
-        run: cargo build --release --manifest-path helper/Cargo.toml
-        working-directory: nodus/src-tauri
+      # Сначала фронтенд и helper: tauri-build проверяет наличие ресурсов и dist/
+      - name: Typecheck + build (frontend + helper)
+        run: npm run build
       - name: Test tg-core
         run: cargo test --manifest-path crates/tg-core/Cargo.toml --locked
-        working-directory: nodus
-      - name: Test src-tauri lib
+      - name: Test app lib (zapret module, config)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
-        working-directory: nodus
       - name: Test helper
-        run: cargo test --manifest-path helper/Cargo.toml --locked
-        working-directory: nodus/src-tauri
-      - name: Typecheck + build
-        run: npm run build
-        working-directory: nodus
+        run: cargo test --manifest-path src-tauri/helper/Cargo.toml --locked

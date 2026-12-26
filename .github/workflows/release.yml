@@ -4,33 +4,33 @@ on:
   push:
     tags: ["v*"]
 
+permissions:
+  contents: write
+
 jobs:
-  build:
+  release:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.88.0
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: actions/setup-node@v4
         with:
           node-version: 20
       - name: Install deps
         run: npm ci
-        working-directory: nodus
-      - name: Build
-        run: npm run build
-        working-directory: nodus
+      # Сборка NSIS-установщика, подпись обновлений (TAURI_SIGNING_*) и
+      # публикация GitHub Release с latest.json, который читает апдейтер.
+      # NODUS_ZAPRET_PUBKEY нужен на этом шаге: Rust компилируется здесь, а не в npm run build.
+      - name: Build and publish release
+        uses: tauri-apps/tauri-action@v0
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NODUS_ZAPRET_PUBKEY: ${{ secrets.NODUS_ZAPRET_PUBKEY }}
-      - name: Tauri build
-        run: npx tauri build
-        working-directory: nodus
-        env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
         with:
-          name: nodus-release
-          path: nodus/src-tauri/target/release/bundle/nsis/*
+          tagName: ${{ github.ref_name }}
+          releaseName: "NODUS ${{ github.ref_name }}"
+          releaseBody: "Установщик NSIS. Апдейтер читает latest.json из этого релиза."
+          releaseDraft: true
+          prerelease: false

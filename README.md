@@ -10,7 +10,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](#)
-[![Version](https://img.shields.io/badge/version-0.1.1-orange)](https://github.com/mlotov/NODUS/releases)
+[![Version](https://img.shields.io/badge/version-0.1.4-orange)](https://github.com/mlotov/NODUS/releases)
 [![CI](https://github.com/mlotov/NODUS/actions/workflows/ci.yml/badge.svg)](https://github.com/mlotov/NODUS/actions/workflows/ci.yml)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)](https://tauri.app)
 [![Rust](https://img.shields.io/badge/Rust-stable-CE422B?logo=rust&logoColor=white)](https://www.rust-lang.org)
@@ -60,7 +60,7 @@
 ### Требования
 
 - Node.js 20+
-- Rust 1.88+ (stable, тулчейн `x86_64-pc-windows-msvc`; lockfile использует icu 2.4)
+- Rust 1.97+ (тулчейн `x86_64-pc-windows-msvc`; версия закреплена в `rust-toolchain.toml`, Cargo.lock требует 1.97+)
 - MSVC Build Tools (`link.exe`)
 - WebView2 Runtime (встроен в Windows 11)
 
@@ -122,7 +122,7 @@ Fake TLS (`ee`) оборачивает клиентскую сторону: пр
 ## ✅ Проверка
 
 ```shell
-cargo test --manifest-path crates/tg-core/Cargo.toml          # 46 тестов
+cargo test --manifest-path crates/tg-core/Cargo.toml          # юнит и интеграционные тесты прокси
 cargo run --example smoke --manifest-path crates/tg-core/Cargo.toml
 cargo run --example smoke_faketls --manifest-path crates/tg-core/Cargo.toml
 cargo run --example smoke_cf --manifest-path crates/tg-core/Cargo.toml
@@ -133,7 +133,9 @@ Live smoke-тесты отправляют реальный MTProto `req_pq_mult
 
 ## ⚠️ Известные ограничения
 
-- Ключи подписи апдейтера не настроены (обновления неподписанные, пока ключи не заданы).
+- Апдейтер приложения проверяет подпись (pubkey в `tauri.conf.json`); для работы нужен `latest.json` в опубликованном релизе (см. workflow `release.yml`).
+- Подписанный канал обновления zapret требует сборки с `NODUS_ZAPRET_PUBKEY` и опубликованного `zapret-manifest.json`. По умолчанию используется канал `upstream-direct`, который доверяет digest-у релиза GitHub.
+- Прокси слушает только loopback (`127.0.0.1` / `::1`), внешние адреса запрещены.
 - Установка службы Zapret требует UAC (повышенный helper); проверена логика, но не сам запрос UAC.
 - Сборка только под Windows (бэкенд macOS удалён по ТЗ).
 

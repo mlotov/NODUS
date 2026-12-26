@@ -416,6 +416,8 @@ fn tg_link_for(cfg: &ProxyConfigView) -> String {
 }
 
 fn build_proxy_config(view: &ProxyConfigView) -> Result<tg_core::ProxyConfig, String> {
+    // Защита и от ручной правки config.json: внешние адреса не запускаем.
+    tg_core::config::validate_listen_host(&view.host)?;
     let mut pc = tg_core::ProxyConfig::default();
     pc.host = view.host.clone();
     pc.port = view.port;
@@ -456,20 +458,44 @@ fn helper_path() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
+/// Аргументы `install-service` из текущих настроек приложения.
+/// Используются и при установке новой версии, и при откате — одна точка сборки.
+fn install_args(cfg: &AppConfig, strategy: &str) -> Vec<String> {
+    let (tcp, udp) = match cfg.game_filter_mode.as_str() {
+        "all" => (cfg.game_filter_tcp_range.clone(), cfg.game_filter_udp_range.clone()),
+        "tcp" => (cfg.game_filter_tcp_range.clone(), "12".to_string()),
+        "udp" => ("12".to_string(), cfg.game_filter_udp_range.clone()),
+        _ => ("12".to_string(), "12".to_string()),
+    };
+    vec![
+        "install-service".to_string(),
+        "--from-current".to_string(),
+        "--strategy".to_string(),
+        strategy.to_string(),
+        "--game-filter-tcp".to_string(),
+        tcp,
+        "--game-filter-udp".to_string(),
+        udp,
+        "--youtube-ws-mode".to_string(),
+        cfg.youtube_ws_mode.clone(),
+        "--ipset-mode".to_string(),
+        cfg.ipset_filter_mode.clone(),
+    ]
+}
+
 /// Запуск elevated-хелпера через PowerShell RunAs (один UAC на действие).
+///
+/// Путь и аргументы передаются через переменные окружения, а не вшиваются в текст
+/// скрипта: содержимое аргументов никогда не разбирается как PowerShell-код.
+/// Строка аргументов собирается по правилам Windows (zapret::cmdline), поэтому
+/// значения с пробелами, например стратегия `general (ALT)`, доходят целиком.
 fn run_helper(args: &[String]) -> Result<(), String> {
     let helper = helper_path().ok_or_else(|| "nodus-admin-helper.exe не найден".to_string())?;
-    let quoted: Vec<String> = args
-        .iter()
-        .map(|a| format!("'{}'", a.replace('\'', "''")))
-        .collect();
-    let ps = format!(
-        "$p = Start-Process -FilePath '{}' -ArgumentList {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
-        helper.display().to_string().replace('\'', "''"),
-        quoted.join(",")
-    );
+    const PS: &str = "$p = Start-Process -FilePath $env:NODUS_HELPER_EXE -ArgumentList $env:NODUS_HELPER_ARGS -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode";
     let out = hidden(Command::new("powershell"))
-        .args(["-NoProfile", "-Command", &ps])
+        .args(["-NoProfile", "-NonInteractive", "-Command", PS])
+        .env("NODUS_HELPER_EXE", &helper)
+        .env("NODUS_HELPER_ARGS", zapret::cmdline::join_args(args))
         .output()
         .map_err(|e| e.to_string())?;
     let code = out.status.code().unwrap_or(-1);
@@ -842,9 +868,7 @@ async fn tg_update_config(
     if secret.len() != 32 || !secret.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("секрет должен быть 32 hex-символа".into());
     }
-    if host.trim().is_empty() {
-        return Err("хост не может быть пустым".into());
-    }
+    tg_core::config::validate_listen_host(&host)?;
     if port == 0 {
         return Err("порт должен быть 1..65535".into());
     }
@@ -854,6 +878,14 @@ async fn tg_update_config(
     if let Some(domain) = &fake_tls_domain {
         if !domain.is_empty() && !tg_core::cf_domains::is_valid_domain(domain) {
             return Err(format!("некорректный домен Fake TLS: {domain}"));
+        }
+    }
+    for list in [&cfproxy_user_domains, &cfproxy_worker_domains].into_iter().flatten() {
+        for d in list {
+            let d = d.trim().to_lowercase();
+            if !d.is_empty() && !tg_core::cf_domains::is_valid_domain(&d) {
+                return Err(format!("некорректный CF-домен: {d}"));
+            }
         }
     }
     let was_running = *state.tg_running.lock().unwrap();
@@ -922,6 +954,29 @@ async fn zapret_check_update(state: State<'_, AppState>) -> Result<zapret::updat
     Ok(res)
 }
 
+#[cfg(windows)]
+fn service_installed() -> bool {
+    hidden(Command::new("sc"))
+        .args(["query", SERVICE_NAME])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn service_installed() -> bool {
+    false
+}
+
+/// Вернуть службу в состояние до обновления: переустановить прежнюю или удалить.
+fn restore_service(was_installed: bool, args: &[String]) {
+    if was_installed {
+        let _ = run_helper(args);
+    } else {
+        let _ = run_helper(&["remove-service".to_string()]);
+    }
+}
+
 #[tauri::command]
 async fn zapret_apply_update(
     app: AppHandle,
@@ -965,15 +1020,7 @@ async fn zapret_apply_update(
     // Снимок указателей и состояния службы до переключения.
     let root = zapret::store::root_dir();
     let snapshot = zapret::store::snapshot_pointers(&root);
-    let service_was_installed = {
-        #[cfg(windows)]
-        {
-            hidden(Command::new("sc")).args(["query", SERVICE_NAME]).output()
-                .map(|o| o.status.success()).unwrap_or(false)
-        }
-        #[cfg(not(windows))]
-        { false }
-    };
+    let service_was_installed = service_installed();
 
     let pointer = match zapret::update::install_staged(&extracted, &staging, &entry, &sha, &ipset_mode) {
         Ok(p) => p,
@@ -983,60 +1030,23 @@ async fn zapret_apply_update(
         }
     };
 
+    // Аргументы службы: одни и те же для установки новой версии и для отката.
+    let strategy = state
+        .config
+        .lock()
+        .unwrap()
+        .zapret_strategy
+        .clone()
+        .unwrap_or_else(|| "general".into());
+    let svc_args = install_args(&state.config.lock().unwrap(), &strategy);
+
     // Пересоздать службу на новой версии (UAC один раз).
-    let strategy = {
-        let c = state.config.lock().unwrap();
-        c.zapret_strategy.clone().unwrap_or_else(|| "general".into())
-    };
-    let (gf_tcp, gf_udp, ytw) = {
-        let c = state.config.lock().unwrap();
-        let (t, u) = match c.game_filter_mode.as_str() {
-            "all" => (c.game_filter_tcp_range.clone(), c.game_filter_udp_range.clone()),
-            "tcp" => (c.game_filter_tcp_range.clone(), "12".into()),
-            "udp" => ("12".into(), c.game_filter_udp_range.clone()),
-            _ => ("12".into(), "12".into()),
-        };
-        (t, u, c.youtube_ws_mode.clone())
-    };
-    let args = vec![
-        "install-service".to_string(),
-        "--from-current".to_string(),
-        "--strategy".to_string(),
-        strategy,
-        "--game-filter-tcp".to_string(),
-        gf_tcp,
-        "--game-filter-udp".to_string(),
-        gf_udp,
-        "--youtube-ws-mode".to_string(),
-        ytw,
-        "--ipset-mode".to_string(),
-        ipset_mode.clone(),
-    ];
     progress(zapret::update::Progress { stage: "service".into(), percent: 0, message: "Установка службы".into() });
-    let helper_ok = run_helper(&args).is_ok();
+    let helper_ok = run_helper(&svc_args).is_ok();
     if !helper_ok {
-        // откат
         progress(zapret::update::Progress { stage: "rollback".into(), percent: 0, message: "Откат указателей".into() });
         let _ = zapret::store::restore_pointers(&root, &snapshot);
-        if service_was_installed {
-            let _ = run_helper(&[
-                "install-service".to_string(),
-                "--from-current".to_string(),
-                "--strategy".to_string(),
-                state.config.lock().unwrap().zapret_strategy.clone().unwrap_or_else(|| "general".into()),
-                "--game-filter-tcp".to_string(),
-                "12".to_string(),
-                "--game-filter-udp".to_string(),
-                "12".to_string(),
-                "--youtube-ws-mode".to_string(),
-                "ws-disorder".to_string(),
-                "--ipset-mode".to_string(),
-                ipset_mode.clone(),
-            ]);
-        } else {
-            let _ = run_helper(&["remove-service".to_string()]);
-        }
-        // очистка staging и битого каталога версии
+        restore_service(service_was_installed, &svc_args);
         let failed_dir = root.join("versions").join(format!("failed-{}", pointer.version));
         let version_dir = root.join(&pointer.dir);
         if version_dir.exists() {
@@ -1049,29 +1059,10 @@ async fn zapret_apply_update(
 
     // health-check до 10 секунд
     progress(zapret::update::Progress { stage: "health".into(), percent: 0, message: "Проверка службы".into() });
-    let healthy = health_check_service();
-    if !healthy {
-        // откат
+    if !health_check_service() {
         progress(zapret::update::Progress { stage: "rollback".into(), percent: 0, message: "Откат на предыдущую версию".into() });
         let _ = zapret::store::restore_pointers(&root, &snapshot);
-        if service_was_installed {
-            let _ = run_helper(&[
-                "install-service".to_string(),
-                "--from-current".to_string(),
-                "--strategy".to_string(),
-                state.config.lock().unwrap().zapret_strategy.clone().unwrap_or_else(|| "general".into()),
-                "--game-filter-tcp".to_string(),
-                "12".to_string(),
-                "--game-filter-udp".to_string(),
-                "12".to_string(),
-                "--youtube-ws-mode".to_string(),
-                "ws-disorder".to_string(),
-                "--ipset-mode".to_string(),
-                ipset_mode.clone(),
-            ]);
-        } else {
-            let _ = run_helper(&["remove-service".to_string()]);
-        }
+        restore_service(service_was_installed, &svc_args);
         let failed_dir = root.join("versions").join(format!("failed-{}", pointer.version));
         let version_dir = root.join(&pointer.dir);
         if version_dir.exists() {
@@ -1091,41 +1082,20 @@ async fn zapret_apply_update(
 #[tauri::command]
 fn zapret_rollback(state: State<'_, AppState>) -> Result<String, String> {
     let root = zapret::store::root_dir();
-    let ipset_mode = state.config.lock().unwrap().ipset_filter_mode.clone();
     let snapshot = zapret::store::snapshot_pointers(&root);
     let prev = zapret::update::rollback_pointers()?
         .ok_or_else(|| "нет предыдущей версии для отката".to_string())?;
 
-    let strategy = {
-        let c = state.config.lock().unwrap();
-        c.zapret_strategy.clone().unwrap_or_else(|| "general".into())
-    };
-    let (gf_tcp, gf_udp, ytw) = {
-        let c = state.config.lock().unwrap();
-        let (t, u) = match c.game_filter_mode.as_str() {
-            "all" => (c.game_filter_tcp_range.clone(), c.game_filter_udp_range.clone()),
-            "tcp" => (c.game_filter_tcp_range.clone(), "12".into()),
-            "udp" => ("12".into(), c.game_filter_udp_range.clone()),
-            _ => ("12".into(), "12".into()),
-        };
-        (t, u, c.youtube_ws_mode.clone())
-    };
-    let args = vec![
-        "install-service".to_string(),
-        "--from-current".to_string(),
-        "--strategy".to_string(),
-        strategy,
-        "--game-filter-tcp".to_string(),
-        gf_tcp,
-        "--game-filter-udp".to_string(),
-        gf_udp,
-        "--youtube-ws-mode".to_string(),
-        ytw,
-        "--ipset-mode".to_string(),
-        ipset_mode,
-    ];
+    let strategy = state
+        .config
+        .lock()
+        .unwrap()
+        .zapret_strategy
+        .clone()
+        .unwrap_or_else(|| "general".into());
+    let args = install_args(&state.config.lock().unwrap(), &strategy);
     if run_helper(&args).is_err() || !health_check_service() {
-        // восстановить snapshot
+        // восстановить снимок указателей
         let _ = zapret::store::restore_pointers(&root, &snapshot);
         return Err("откат не удался, указатели восстановлены".into());
     }
@@ -1180,8 +1150,9 @@ fn open_zapret_dir() -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn zapret_update_ipset() -> Result<usize, String> {
-    zapret::ipset::update_ipset().await
+async fn zapret_update_ipset(state: State<'_, AppState>) -> Result<usize, String> {
+    let mode = state.config.lock().unwrap().ipset_filter_mode.clone();
+    zapret::ipset::update_ipset(&mode).await
 }
 
 #[tauri::command]
@@ -1239,40 +1210,14 @@ fn zapret_apply(state: State<'_, AppState>, strategy_id: String) -> Result<(), S
     if current_os() != "windows" {
         return Err("zapret поддерживается только на Windows".into());
     }
+    if !zapret::validate::is_valid_strategy_id(&strategy_id) {
+        return Err(format!("некорректный идентификатор стратегии: {strategy_id}"));
+    }
     let valid = strategies_list().iter().any(|s| s.id == strategy_id);
     if !valid {
         return Err(format!("неизвестная стратегия: {strategy_id}"));
     }
-    let (gf_mode, gf_tcp, gf_udp, ytw, ipset) = {
-        let c = state.config.lock().unwrap();
-        (
-            c.game_filter_mode.clone(),
-            c.game_filter_tcp_range.clone(),
-            c.game_filter_udp_range.clone(),
-            c.youtube_ws_mode.clone(),
-            c.ipset_filter_mode.clone(),
-        )
-    };
-    let (tcp_range, udp_range) = match gf_mode.as_str() {
-        "all" => (gf_tcp, gf_udp),
-        "tcp" => (gf_tcp, "12".to_string()),
-        "udp" => ("12".to_string(), gf_udp),
-        _ => ("12".to_string(), "12".to_string()),
-    };
-    let args = vec![
-        "install-service".to_string(),
-        "--from-current".to_string(),
-        "--strategy".to_string(),
-        strategy_id.clone(),
-        "--game-filter-tcp".to_string(),
-        tcp_range,
-        "--game-filter-udp".to_string(),
-        udp_range,
-        "--youtube-ws-mode".to_string(),
-        ytw,
-        "--ipset-mode".to_string(),
-        ipset,
-    ];
+    let args = install_args(&state.config.lock().unwrap(), &strategy_id);
     run_helper(&args)?;
     {
         let mut cfg = state.config.lock().unwrap();
@@ -1332,12 +1277,45 @@ fn zapret_set_options(
     youtube_ws_mode: Option<String>,
     ipset_filter_mode: Option<String>,
 ) -> Result<(), String> {
+    // Сначала проверяем все значения, и только потом меняем конфиг.
+    if let Some(v) = &game_filter_mode {
+        if !zapret::validate::is_valid_game_filter_mode(v) {
+            return Err(format!("некорректный режим Game Filter: {v}"));
+        }
+    }
+    // Диапазон проверяем только если эффективный режим Game Filter его использует:
+    // при выключенном фильтре поле может быть пустым, и это не ошибка.
+    let effective_mode = match &game_filter_mode {
+        Some(m) => m.clone(),
+        None => state.config.lock().unwrap().game_filter_mode.clone(),
+    };
+    if matches!(effective_mode.as_str(), "all" | "tcp") {
+        if let Some(v) = &game_filter_tcp_range {
+            if !zapret::validate::is_valid_range(v) {
+                return Err(format!("некорректный диапазон TCP: {v}"));
+            }
+        }
+    }
+    if matches!(effective_mode.as_str(), "all" | "udp") {
+        if let Some(v) = &game_filter_udp_range {
+            if !zapret::validate::is_valid_range(v) {
+                return Err(format!("некорректный диапазон UDP: {v}"));
+            }
+        }
+    }
+    if let Some(v) = &youtube_ws_mode {
+        if !zapret::validate::is_valid_youtube_ws_mode(v) {
+            return Err(format!("некорректный режим YouTube WS: {v}"));
+        }
+    }
+    if let Some(v) = &ipset_filter_mode {
+        if !zapret::validate::is_valid_ipset_mode(v) {
+            return Err(format!("некорректный режим IPSet: {v}"));
+        }
+    }
     {
         let mut cfg = state.config.lock().unwrap();
         if let Some(v) = game_filter_mode {
-            if !matches!(v.as_str(), "disabled" | "all" | "tcp" | "udp") {
-                return Err(format!("некорректный режим Game Filter: {v}"));
-            }
             cfg.game_filter_mode = v;
         }
         if let Some(v) = game_filter_tcp_range {
@@ -1347,15 +1325,9 @@ fn zapret_set_options(
             cfg.game_filter_udp_range = v;
         }
         if let Some(v) = youtube_ws_mode {
-            if !matches!(v.as_str(), "disabled" | "ws-fake" | "ws-disorder" | "ws-disorder2") {
-                return Err(format!("некорректный режим YouTube WS: {v}"));
-            }
             cfg.youtube_ws_mode = v;
         }
         if let Some(v) = ipset_filter_mode {
-            if !matches!(v.as_str(), "loaded" | "none" | "any") {
-                return Err(format!("некорректный режим IPSet: {v}"));
-            }
             cfg.ipset_filter_mode = v;
         }
     }
@@ -1364,12 +1336,13 @@ fn zapret_set_options(
 }
 
 #[tauri::command]
-fn get_diagnostics() -> Vec<DiagItem> {
-    diag_impl()
+fn get_diagnostics(state: State<'_, AppState>) -> Vec<DiagItem> {
+    let port = state.config.lock().unwrap().tg.port;
+    diag_impl(port)
 }
 
 #[cfg(windows)]
-fn diag_impl() -> Vec<DiagItem> {
+fn diag_impl(port: u16) -> Vec<DiagItem> {
     let mut out = Vec::new();
 
     let bfe = hidden(Command::new("sc")).args(["query", "BFE"]).output();
@@ -1447,9 +1420,9 @@ fn diag_impl() -> Vec<DiagItem> {
     });
 
     // Порт TG-прокси: занят ли другим процессом.
-    let port_free = std::net::TcpListener::bind("127.0.0.1:1443").is_ok();
+    let port_free = std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
     out.push(DiagItem {
-        name: "Порт 1443".into(),
+        name: format!("Порт {port}"),
         ok: port_free,
         detail: if port_free {
             "свободен".into()
@@ -1462,7 +1435,7 @@ fn diag_impl() -> Vec<DiagItem> {
 }
 
 #[cfg(not(windows))]
-fn diag_impl() -> Vec<DiagItem> {
+fn diag_impl(_port: u16) -> Vec<DiagItem> {
     vec![DiagItem {
         name: "Диагностика".into(),
         ok: false,

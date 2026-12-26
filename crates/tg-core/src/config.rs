@@ -108,6 +108,24 @@ pub fn parse_dc_ip_list(entries: &[String]) -> Result<HashMap<i32, String>, Stri
     Ok(out)
 }
 
+/// Проверка адреса, на котором слушает локальный прокси.
+///
+/// Разрешены только loopback-адреса (`127.0.0.1`, `::1`, `localhost`): прокси не
+/// должен быть доступен другим машинам в сети, даже если секрет известен.
+pub fn validate_listen_host(host: &str) -> Result<(), String> {
+    let h = host.trim();
+    if h.eq_ignore_ascii_case("localhost") {
+        return Ok(());
+    }
+    match h.parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_loopback() => Ok(()),
+        Ok(_) => Err(format!(
+            "адрес {h} не разрешён: прокси слушает только loopback (127.0.0.1 или ::1)"
+        )),
+        Err(_) => Err(format!("некорректный хост: {h:?}")),
+    }
+}
+
 /// `coerce_domain_list`: строка/список → плоский дедуплицированный список доменов.
 pub fn coerce_domain_list(values: &[String]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
@@ -129,6 +147,18 @@ pub fn coerce_domain_list(values: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listen_host_is_loopback_only() {
+        assert!(validate_listen_host("127.0.0.1").is_ok());
+        assert!(validate_listen_host("::1").is_ok());
+        assert!(validate_listen_host("localhost").is_ok());
+        assert!(validate_listen_host("0.0.0.0").is_err());
+        assert!(validate_listen_host("192.168.1.10").is_err());
+        assert!(validate_listen_host("::").is_err());
+        assert!(validate_listen_host("example.com").is_err());
+        assert!(validate_listen_host("").is_err());
+    }
 
     #[test]
     fn defaults_match_tray_config() {

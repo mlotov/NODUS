@@ -106,24 +106,31 @@ pub fn version_dir_name(version: &str, sha256: &str) -> String {
     format!("versions/{version}-{hash8}")
 }
 
-/// Перенести пользовательские списки из старого каталога в vault, затем в новый.
+/// Файлы пользовательских списков, которые переживают обновление.
+pub const USER_LIST_FILES: [&str; 3] = [
+    "list-general-user.txt",
+    "list-exclude-user.txt",
+    "ipset-exclude-user.txt",
+];
+
+/// Перенести пользовательские списки в новую версию.
+///
+/// Источник истины — активная (старая) версия: в ней лежат последние правки.
+/// Копия в vault обновляется из неё при каждом переносе, а затем кладётся в новую версию.
 pub fn migrate_user_lists(root: &Path, old_dir: &Path, new_dir: &Path) -> Result<(), String> {
     let vault = root.join("user-lists");
     std::fs::create_dir_all(&vault).map_err(|e| e.to_string())?;
+    let dst_lists = new_dir.join("lists");
+    std::fs::create_dir_all(&dst_lists).map_err(|e| e.to_string())?;
 
-    for name in [
-        "list-general-user.txt",
-        "list-exclude-user.txt",
-        "ipset-exclude-user.txt",
-    ] {
+    for name in USER_LIST_FILES {
         let old = old_dir.join("lists").join(name);
         let vaulted = vault.join(name);
-        if old.exists() && !vaulted.exists() {
-            let _ = std::fs::copy(&old, &vaulted);
+        if old.exists() {
+            std::fs::copy(&old, &vaulted).map_err(|e| format!("{name}: {e}"))?;
         }
-        let dst = new_dir.join("lists").join(name);
         if vaulted.exists() {
-            let _ = std::fs::copy(&vaulted, &dst);
+            std::fs::copy(&vaulted, dst_lists.join(name)).map_err(|e| format!("{name}: {e}"))?;
         }
     }
     Ok(())
@@ -193,26 +200,70 @@ pub fn cleanup_staging(root: &Path) {
     }
 }
 
-/// Применить режим ipset к каталогу версии (семантика :ipset_switch).
+/// Заглушка, которой подменяется список в режиме `none` (как в апстриме).
+pub const IPSET_PLACEHOLDER: &str = "203.0.113.113/32\n";
+
+/// true, если содержимое — не реальный список (пусто или заглушка).
+pub fn is_ipset_disabled_content(text: &str) -> bool {
+    let t = text.trim();
+    t.is_empty() || t == IPSET_PLACEHOLDER.trim()
+}
+
+/// Применить режим ipset к каталогу версии.
+///
+/// Инвариант: реальный список всегда лежит либо в `ipset-all.txt` (режим loaded),
+/// либо в `ipset-all.txt.backup` (режимы none/any). Повторные переключения
+/// не затирают backup заглушкой.
 pub fn apply_ipset_mode(version_dir: &Path, mode: &str) -> Result<(), String> {
     let lists = version_dir.join("lists");
-    let list_file = lists.join("ipset-all.txt");
+    std::fs::create_dir_all(&lists).map_err(|e| e.to_string())?;
+    let live = lists.join("ipset-all.txt");
     let backup = lists.join("ipset-all.txt.backup");
     match mode {
-        "none" => {
-            if list_file.exists() && !backup.exists() {
-                std::fs::rename(&list_file, &backup).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&list_file, "203.0.113.113/32\n").map_err(|e| e.to_string())?;
-        }
-        "any" => {
-            std::fs::write(&list_file, "").map_err(|e| e.to_string())?;
-        }
         "loaded" => {
             if backup.exists() {
-                let _ = std::fs::remove_file(&list_file);
-                std::fs::rename(&backup, &list_file).map_err(|e| e.to_string())?;
+                let real = std::fs::read_to_string(&backup).map_err(|e| e.to_string())?;
+                std::fs::write(&live, real).map_err(|e| e.to_string())?;
+                std::fs::remove_file(&backup).map_err(|e| e.to_string())?;
+            } else if !live.exists() {
+                return Err("нет списка ipset: ни ipset-all.txt, ни backup".into());
             }
+        }
+        "none" | "any" => {
+            if live.exists() {
+                let cur = std::fs::read_to_string(&live).map_err(|e| e.to_string())?;
+                if !is_ipset_disabled_content(&cur) {
+                    std::fs::write(&backup, cur).map_err(|e| e.to_string())?;
+                }
+            }
+            let content = if mode == "none" { IPSET_PLACEHOLDER } else { "" };
+            std::fs::write(&live, content).map_err(|e| e.to_string())?;
+        }
+        _ => return Err(format!("invalid ipset mode: {mode}")),
+    }
+    Ok(())
+}
+
+/// Записать новый список ipset с учётом текущего режима (для обновления списка).
+///
+/// В режиме loaded новый список сразу активен. В none/any он сохраняется в backup,
+/// а live-файл остаётся заглушкой/пустым, так что режим не нарушается.
+pub fn write_ipset_list(version_dir: &Path, mode: &str, text: &str) -> Result<(), String> {
+    let lists = version_dir.join("lists");
+    std::fs::create_dir_all(&lists).map_err(|e| e.to_string())?;
+    let live = lists.join("ipset-all.txt");
+    let backup = lists.join("ipset-all.txt.backup");
+    match mode {
+        "loaded" => {
+            std::fs::write(&live, text).map_err(|e| e.to_string())?;
+            if backup.exists() {
+                std::fs::remove_file(&backup).map_err(|e| e.to_string())?;
+            }
+        }
+        "none" | "any" => {
+            std::fs::write(&backup, text).map_err(|e| e.to_string())?;
+            let content = if mode == "none" { IPSET_PLACEHOLDER } else { "" };
+            std::fs::write(&live, content).map_err(|e| e.to_string())?;
         }
         _ => return Err(format!("invalid ipset mode: {mode}")),
     }
@@ -354,5 +405,77 @@ mod tests {
         assert_eq!(back.version, "2.0.0");
         assert_eq!(back.dir, p.dir);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn tmp_root(name: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("nodus-store-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn put(p: &Path, text: &str) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn user_lists_survive_second_update() {
+        let root = tmp_root("userlists");
+        let (v1, v2, v3) = (root.join("versions/v1"), root.join("versions/v2"), root.join("versions/v3"));
+        for d in [&v2, &v3] {
+            std::fs::create_dir_all(d.join("lists")).unwrap();
+        }
+        put(&v1.join("lists/list-general-user.txt"), "A-first\n");
+        migrate_user_lists(&root, &v1, &v2).unwrap();
+        // правка в активной версии после первого обновления
+        put(&v2.join("lists/list-general-user.txt"), "B-edited-later\n");
+        migrate_user_lists(&root, &v2, &v3).unwrap();
+        let got = std::fs::read_to_string(v3.join("lists/list-general-user.txt")).unwrap();
+        assert_eq!(got, "B-edited-later\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ipset_update_survives_mode_toggle() {
+        let root = tmp_root("ipset-toggle");
+        let d = root.join("versions/v1");
+        put(&d.join("lists/ipset-all.txt"), "L1\n");
+        // обновление списка в режиме loaded
+        write_ipset_list(&d, "loaded", "L2\n").unwrap();
+        apply_ipset_mode(&d, "none").unwrap();
+        apply_ipset_mode(&d, "loaded").unwrap();
+        let got = std::fs::read_to_string(d.join("lists/ipset-all.txt")).unwrap();
+        assert_eq!(got, "L2\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ipset_update_while_disabled_keeps_mode_and_list() {
+        let root = tmp_root("ipset-none");
+        let d = root.join("versions/v1");
+        put(&d.join("lists/ipset-all.txt"), "L1\n");
+        apply_ipset_mode(&d, "none").unwrap();
+        // обновление в режиме none не должно включить список и не должно затереть backup заглушкой
+        write_ipset_list(&d, "none", "L2\n").unwrap();
+        let live = std::fs::read_to_string(d.join("lists/ipset-all.txt")).unwrap();
+        assert_eq!(live, IPSET_PLACEHOLDER);
+        apply_ipset_mode(&d, "none").unwrap(); // повторное «none» — без порчи backup
+        apply_ipset_mode(&d, "loaded").unwrap();
+        let got = std::fs::read_to_string(d.join("lists/ipset-all.txt")).unwrap();
+        assert_eq!(got, "L2\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ipset_any_mode_roundtrip() {
+        let root = tmp_root("ipset-any");
+        let d = root.join("versions/v1");
+        put(&d.join("lists/ipset-all.txt"), "L1\n");
+        apply_ipset_mode(&d, "any").unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("lists/ipset-all.txt")).unwrap(), "");
+        apply_ipset_mode(&d, "loaded").unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("lists/ipset-all.txt")).unwrap(), "L1\n");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

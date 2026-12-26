@@ -2,7 +2,7 @@
 name = "nodus"
 version = "0.1.4"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.97"
 description = "NODUS — Zapret + Telegram proxy in one lightweight desktop app"
 license = "MIT"
 
@@ -33,7 +33,3 @@ sha2 = "0.10"
 ed25519-dalek = "2"
 base64 = "0.22"
 hex = "0.4"
-# Кандидаты агента на этапе интеграции (см. BRIEF-NODUS, раздел 3):
-# tauri-plugin-single-instance = "2"   — один экземпляр приложения
-# tauri-plugin-autostart = "2"         — автозапуск (или HKCU Run вручную)
-# tauri-plugin-opener = "2"            — tg:// и папки, с узким scope в capabilities

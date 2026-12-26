@@ -53,8 +53,7 @@ def cmd_prepare(args):
             "zapret_macos": [],
         },
     }
-    text = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    # pretty but deterministic: use indent=2 with sorted keys, LF ending, no BOM
+    # pretty but deterministic: sorted keys, indent=2, LF ending, no BOM
     text = json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
     with open(args.output, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)

@@ -185,28 +185,41 @@ fn substitute(template: &str, game_tcp: &str, game_udp: &str, ytw_mode: &str) ->
         .replace("{YoutubeWSProfile}", &yt_profile)
 }
 
-/// Переключение ipset-файлов в рантайм-копии (семантика `:ipset_switch`).
+/// Заглушка, которой подменяется список в режиме `none` (как в апстриме).
+/// Должна совпадать с zapret::store::IPSET_PLACEHOLDER в приложении.
+const IPSET_PLACEHOLDER: &str = "203.0.113.113/32\n";
+
+/// Переключение ipset-файлов в рантайм-копии.
+///
+/// Инвариант (тот же, что в приложении): реальный список лежит в `ipset-all.txt`
+/// при режиме loaded и в `ipset-all.txt.backup` при none/any. Повторные переключения
+/// не затирают backup заглушкой.
 fn apply_ipset_mode(runtime: &Path, mode: &str) -> Result<(), String> {
     let lists = runtime.join("lists");
-    let list_file = lists.join("ipset-all.txt");
+    let live = lists.join("ipset-all.txt");
     let backup = lists.join("ipset-all.txt.backup");
+    fs::create_dir_all(&lists).map_err(|e| e.to_string())?;
     match mode {
-        "none" => {
-            if list_file.exists() && !backup.exists() {
-                fs::rename(&list_file, &backup).map_err(|e| e.to_string())?;
-            }
-            fs::write(&list_file, "203.0.113.113/32\n").map_err(|e| e.to_string())?;
-        }
-        "any" => {
-            fs::write(&list_file, "").map_err(|e| e.to_string())?;
-        }
         "loaded" => {
             if backup.exists() {
-                let _ = fs::remove_file(&list_file);
-                fs::rename(&backup, &list_file).map_err(|e| e.to_string())?;
-            } else if !list_file.exists() {
-                return Err("no backup to restore: ipset-all.txt.backup missing".into());
+                let real = fs::read_to_string(&backup).map_err(|e| e.to_string())?;
+                fs::write(&live, real).map_err(|e| e.to_string())?;
+                fs::remove_file(&backup).map_err(|e| e.to_string())?;
+            } else if !live.exists() {
+                return Err("no list: ipset-all.txt и backup отсутствуют".into());
             }
+        }
+        "none" | "any" => {
+            if live.exists() {
+                let cur = fs::read_to_string(&live).map_err(|e| e.to_string())?;
+                let t = cur.trim();
+                let disabled = t.is_empty() || t == IPSET_PLACEHOLDER.trim();
+                if !disabled {
+                    fs::write(&backup, cur).map_err(|e| e.to_string())?;
+                }
+            }
+            let content = if mode == "none" { IPSET_PLACEHOLDER } else { "" };
+            fs::write(&live, content).map_err(|e| e.to_string())?;
         }
         _ => return Err(format!("invalid ipset mode: {mode}")),
     }

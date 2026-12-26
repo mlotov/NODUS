@@ -97,15 +97,24 @@ pub fn extract_zip(zip_path: &Path, dest: &Path) -> Result<usize, String> {
         if !out_path.starts_with(dest) {
             return Err(format!("zip-slip: {raw_name}"));
         }
+        // Лимит проверяется ДО аллокации: по заголовку и по реально прочитанным байтам.
+        let remaining = MAX_TOTAL_BYTES - total;
+        if entry.size() > remaining {
+            return Err("распакованный объём больше лимита 50 МБ".into());
+        }
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-        total += buf.len() as u64;
-        if total > MAX_TOTAL_BYTES {
+        let mut buf = Vec::with_capacity(entry.size() as usize);
+        // take(remaining + 1): если прочитано больше остатка, лимит нарушен, но не более чем +1 байт
+        let read = (&mut entry)
+            .take(remaining + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())? as u64;
+        if read > remaining {
             return Err("распакованный объём больше лимита 50 МБ".into());
         }
+        total += read;
         std::fs::write(&out_path, &buf).map_err(|e| e.to_string())?;
         count += 1;
     }

@@ -10,9 +10,12 @@
 //! - [`store`] — версионное хранилище (`versions/`, `current.json`, vault);
 //! - [`update`] — оркестрация пайплайна, health-check, rollback;
 //! - [`ipset`] — обновление IPSet-листа;
-//! - [`hosts`] — проверка hosts.
+//! - [`hosts`] — проверка hosts;
+//! - [`validate`] — проверки входных значений;
+//! - [`cmdline`] — экранирование аргументов для elevated-helper.
 
 pub mod channel;
+pub mod cmdline;
 pub mod downloader;
 pub mod extractor;
 pub mod hosts;
@@ -22,3 +25,4 @@ pub mod semver;
 pub mod store;
 pub mod strategies_gen;
 pub mod update;
+pub mod validate;

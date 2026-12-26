@@ -22,6 +22,10 @@ pub async fn download_and_verify(
     if !url_allowed(url) {
         return Err(format!("URL не разрешён: {url}"));
     }
+    // Без ожидаемого SHA-256 архив не принимаем: проверка целостности обязательна.
+    if expected_sha256.trim().is_empty() {
+        return Err("в манифесте нет SHA-256 для архива — загрузка отменена".into());
+    }
     let client = reqwest::Client::builder()
         .use_rustls_tls()
         .connect_timeout(CONNECT_TIMEOUT)
@@ -66,7 +70,7 @@ pub async fn download_and_verify(
     drop(file);
 
     let actual: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if !expected_sha256.is_empty() && !actual.eq_ignore_ascii_case(expected_sha256) {
+    if !actual.eq_ignore_ascii_case(expected_sha256.trim()) {
         let _ = std::fs::remove_file(dest);
         return Err(format!(
             "SHA-256 не совпал: ожидалось {}, получено {actual}",

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+
 
 use crate::config::ProxyConfig;
 use crate::consts::{dc_default_ip, dc_test_ip, ws_domains, WS_PATH, WS_PATH_TEST};
@@ -59,7 +59,8 @@ pub struct ProxyHandle {
     pub config: ProxyConfig,
     pub stats: Arc<ProxyStats>,
     stopped: AtomicBool,
-    stop_tx: Option<oneshot::Sender<()>>,
+    /// Сигнал остановки: true — остановить listener и закрыть все активные сессии.
+    stop_tx: Option<tokio::sync::watch::Sender<bool>>,
     stop_flag_tx: Option<tokio::sync::watch::Sender<bool>>,
 }
 
@@ -75,7 +76,7 @@ impl ProxyHandle {
     pub fn stop_with(&mut self) {
         self.stopped.store(true, Ordering::Relaxed);
         if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send(());
+            let _ = tx.send(true);
         }
         if let Some(tx) = self.stop_flag_tx.take() {
             let _ = tx.send(true);
@@ -195,7 +196,12 @@ pub async fn serve(config: ProxyConfig, log: Arc<dyn LogSink>) -> Result<ProxyHa
         _ => return Err("invalid secret: must be 32 hex chars".to_string()),
     };
 
-    let addr = format!("{}:{}", config.host, config.port);
+    // IPv6-адреса нужно заключать в скобки: `[::1]:1443`.
+    let addr = if config.host.contains(':') {
+        format!("[{}]:{}", config.host, config.port)
+    } else {
+        format!("{}:{}", config.host, config.port)
+    };
     let listener = TcpListener::bind(&addr).await.map_err(|e| e.to_string())?;
 
     let stats = Arc::new(ProxyStats::new());
@@ -214,7 +220,7 @@ pub async fn serve(config: ProxyConfig, log: Arc<dyn LogSink>) -> Result<ProxyHa
         last_bad_handshake: StdMutex::new(None),
     });
 
-    let (tx, rx) = oneshot::channel::<()>();
+    let (tx, rx) = tokio::sync::watch::channel(false);
     let ctx2 = ctx.clone();
     tokio::spawn(async move {
         run_listener(listener, ctx2, rx).await;
@@ -286,23 +292,41 @@ pub async fn serve(config: ProxyConfig, log: Arc<dyn LogSink>) -> Result<ProxyHa
     })
 }
 
+/// Ожидание сигнала остановки. Возвращается и при закрытии отправителя.
+async fn wait_stop(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 async fn run_listener(
     listener: TcpListener,
     ctx: Arc<ServerCtx>,
-    mut stop_rx: oneshot::Receiver<()>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut sweep = tokio::time::interval(Duration::from_secs(30));
     loop {
         tokio::select! {
-            _ = &mut stop_rx => { break; }
+            _ = wait_stop(&mut stop_rx) => { break; }
             _ = sweep.tick() => { ctx.pool.sweep(); }
             res = listener.accept() => {
                 match res {
                     Ok((stream, peer)) => {
                         let ctx = ctx.clone();
                         let label = format!("{}:{}", peer.ip(), peer.port());
+                        let mut session_stop = stop_rx.clone();
+                        // Сессия отменяется при остановке прокси: её сокеты закрываются,
+                        // а не живут до собственного таймаута клиента.
                         tokio::spawn(async move {
-                            let _ = handle_client(stream, label, ctx).await;
+                            tokio::select! {
+                                _ = handle_client(stream, label, ctx) => {}
+                                _ = wait_stop(&mut session_stop) => {}
+                            }
                         });
                     }
                     Err(e) => {
@@ -312,6 +336,8 @@ async fn run_listener(
             }
         }
     }
+    // После остановки освобождаем простаивающие WS-соединения пула.
+    ctx.pool.reset();
 }
 
 /// Прочитать handshake: обычные 64 байта или Fake TLS ClientHello + init внутри TLS.
@@ -653,6 +679,7 @@ async fn connect_cf_worker(
         .config
         .cfproxy_worker_domains
         .iter()
+        .filter(|d| crate::cf_domains::is_valid_domain(d))
         .filter(|d| ctx.worker_available(d))
         .cloned()
         .collect();

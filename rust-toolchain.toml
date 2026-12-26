@@ -1,3 +1,4 @@
 [toolchain]
-channel = "stable"
-# Minimum supported Rust version: 1.88 (icu 2.4 lockfile)
+# Закреплённая версия: Cargo.lock требует rustc >= 1.97 (cargo-platform 0.3.5).
+# Сборка проверена на 1.100.1. Менять вместе с CI и README.
+channel = "1.100.1"
