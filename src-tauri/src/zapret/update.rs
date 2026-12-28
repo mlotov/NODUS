@@ -222,9 +222,12 @@ pub fn install_staged(
 ) -> Result<Pointer, String> {
     let root = store::root_dir();
     let rel = store::version_dir_name(&entry.version, sha256);
+    let versions_root = root.join("versions");
+    std::fs::create_dir_all(&versions_root).map_err(|e| e.to_string())?;
     let target = root.join(&rel);
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // Defense-in-depth: версия из сети не должна вывести target за versions/.
+    if target.parent() != Some(versions_root.as_path()) || rel.contains("..") {
+        return Err(format!("небезопасный каталог версии: {rel}"));
     }
     if target.exists() {
         let _ = std::fs::remove_dir_all(&target);

@@ -182,9 +182,27 @@ impl AppConfig {
     }
 
     pub fn load_from(path: &PathBuf) -> Self {
+        Self::load_or_backup(path).0
+    }
+
+    /// Загрузить конфиг. Битый JSON сохраняется в резервную копию, а флаг
+    /// `can_overwrite=false` запрещает setup'у затирать оригинал дефолтами.
+    pub fn load_or_backup(path: &PathBuf) -> (Self, bool) {
         match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| Self::default()),
-            Err(_) => Self::default(),
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(cfg) => (cfg, true),
+                Err(_) => {
+                    let secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let backup = path.with_extension(format!("json.corrupt-{secs}"));
+                    let _ = std::fs::copy(path, &backup);
+                    (Self::default(), false)
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Self::default(), true),
+            Err(_) => (Self::default(), false),
         }
     }
 }
@@ -196,6 +214,10 @@ pub struct AppState {
     pub config_path: Mutex<Option<PathBuf>>,
     pub tg_running: Mutex<bool>,
     pub tg_handle: Mutex<Option<tg_core::server::ProxyHandle>>,
+    /// Сериализует старт/стоп TG-прокси (команды, трей, автозапуск).
+    pub tg_op_lock: tokio::sync::Mutex<()>,
+    /// Не даёт запустить два UAC-хелпера одновременно.
+    pub zapret_op_lock: tokio::sync::Mutex<()>,
     pub logs: Arc<Mutex<VecDeque<String>>>,
 }
 
@@ -206,6 +228,8 @@ impl AppState {
             config_path: Mutex::new(None),
             tg_running: Mutex::new(false),
             tg_handle: Mutex::new(None),
+            tg_op_lock: tokio::sync::Mutex::new(()),
+            zapret_op_lock: tokio::sync::Mutex::new(()),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(1000))),
         }
     }
@@ -354,6 +378,40 @@ pub struct DiagItem {
 // ---------------------------------------------------------------- helpers
 
 #[cfg(windows)]
+fn service_binary_path() -> Option<PathBuf> {
+    let out = hidden(Command::new("sc"))
+        .args(["qc", SERVICE_NAME])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find(|l| l.to_ascii_uppercase().contains("BINARY_PATH_NAME"))
+        .or_else(|| text.lines().find(|l| l.to_lowercase().contains("winws2.exe")))?;
+    let val = match line.split_once(':') {
+        Some((_, rest)) if line.to_ascii_uppercase().contains("BINARY_PATH_NAME") => rest.trim(),
+        _ => line.trim(),
+    };
+    let raw = if let Some(rest) = val.strip_prefix('"') {
+        rest.split('"').next()?
+    } else {
+        let end = val
+            .find(" --")
+            .or_else(|| val.to_lowercase().find(".exe").map(|i| i + 4))
+            .unwrap_or(val.len());
+        val[..end].trim()
+    };
+    if raw.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(raw))
+    }
+}
+
+#[cfg(windows)]
 fn health_check_service() -> bool {
     let mut consecutive = 0u8;
     let start = std::time::Instant::now();
@@ -372,14 +430,20 @@ fn health_check_service() -> bool {
         if state == "running" {
             consecutive += 1;
             if consecutive >= 2 {
-                // проверка BINARY_PATH_NAME
-                if let Ok(o) = hidden(Command::new("sc")).args(["qc", SERVICE_NAME]).output() {
-                    let text = String::from_utf8_lossy(&o.stdout);
-                    if text.contains("current") && text.contains("winws2.exe") {
+                // Служба должна работать именно с бинарником активной версии,
+                // иначе «успешный» запуск старого пути не считается здоровьем.
+                let expected = zapret::store::current_dir(&runtime_zapret_dir())
+                    .join("bin")
+                    .join("winws2.exe");
+                if let Some(actual) = service_binary_path() {
+                    let norm = |p: &std::path::Path| {
+                        p.to_string_lossy().replace('/', "\\").to_lowercase()
+                    };
+                    if norm(&actual) == norm(&expected) {
                         return true;
                     }
                 }
-                return true;
+                return false;
             }
         } else {
             consecutive = 0;
@@ -489,7 +553,7 @@ fn install_args(cfg: &AppConfig, strategy: &str) -> Vec<String> {
 /// скрипта: содержимое аргументов никогда не разбирается как PowerShell-код.
 /// Строка аргументов собирается по правилам Windows (zapret::cmdline), поэтому
 /// значения с пробелами, например стратегия `general (ALT)`, доходят целиком.
-fn run_helper(args: &[String]) -> Result<(), String> {
+fn run_helper_blocking(args: &[String]) -> Result<(), String> {
     let helper = helper_path().ok_or_else(|| "nodus-admin-helper.exe не найден".to_string())?;
     const PS: &str = "$p = Start-Process -FilePath $env:NODUS_HELPER_EXE -ArgumentList $env:NODUS_HELPER_ARGS -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode";
     let out = hidden(Command::new("powershell"))
@@ -507,6 +571,13 @@ fn run_helper(args: &[String]) -> Result<(), String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ))
     }
+}
+
+async fn run_helper(args: &[String]) -> Result<(), String> {
+    let owned = args.to_vec();
+    tokio::task::spawn_blocking(move || run_helper_blocking(&owned))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 fn zapret_status_impl() -> ZapretStatus {
@@ -626,13 +697,48 @@ fn zapret_assets_version() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn ensure_zapret_user_list_stubs(dir: &std::path::Path) {
+    let lists = dir.join("lists");
+    let _ = std::fs::create_dir_all(&lists);
+    if !lists.join("ipset-exclude-user.txt").exists() {
+        let _ = std::fs::write(lists.join("ipset-exclude-user.txt"), "203.0.113.113/32\n");
+    }
+    if !lists.join("list-general-user.txt").exists() {
+        let _ = std::fs::write(
+            lists.join("list-general-user.txt"),
+            "# Never leave this file empty\ndomain.example.abc\n",
+        );
+    }
+    if !lists.join("list-exclude-user.txt").exists() {
+        let _ = std::fs::write(lists.join("list-exclude-user.txt"), "domain.example.abc\n");
+    }
+}
+
+fn copy_zapret_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if ft.is_dir() {
+            copy_zapret_dir(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 /// Копирование ассетов zapret в %ProgramData%\NODUS\zapret (при первом запуске
 /// или при смене версии ассетов). Источник: ресурсы приложения.
+/// Новые ассеты собираются в staging и публикуются отдельным versioned-каталогом
+/// с атомарным переключением указателя — работающая служба не видит полузаписи.
 fn provision_zapret_assets() -> Result<(), String> {
     let runtime = runtime_zapret_dir();
     // downloaded-версия уже установлена — не затираем её плоской раскладкой
     if zapret::store::current(&runtime)
-        .map(|p| !p.dir.trim().is_empty())
+        .map(|p| !p.dir.trim().is_empty() && p.source != "bundled")
         .unwrap_or(false)
     {
         return Ok(());
@@ -656,6 +762,17 @@ fn provision_zapret_assets() -> Result<(), String> {
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(|s| s.to_string()));
 
+    // Бандловая версия уже развёрнута из прошлого запуска — не пересобираем.
+    if let Some(p) = zapret::store::current(&runtime) {
+        if p.source == "bundled" && src_version.as_deref() == Some(p.version.as_str()) {
+            let dir = zapret::store::resolve_pointer_dir(&runtime, &p.dir);
+            if dir.join("bin").join("winws2.exe").exists() && dir.join("strategies.json").exists() {
+                ensure_zapret_user_list_stubs(&dir);
+                return Ok(());
+            }
+        }
+    }
+
     if runtime.join("bin").join("winws2.exe").exists() && runtime.join("strategies.json").exists() {
         let cur_version = zapret_assets_version();
         if src_version.is_none() || cur_version == src_version {
@@ -676,61 +793,63 @@ fn provision_zapret_assets() -> Result<(), String> {
                 };
                 let _ = zapret::store::write_pointer(&runtime, "current.json", &pointer);
             }
+            ensure_zapret_user_list_stubs(&runtime);
             return Ok(());
         }
     }
 
     std::fs::create_dir_all(&runtime).map_err(|e| e.to_string())?;
-    fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
-        std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
-        for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let ft = entry.file_type().map_err(|e| e.to_string())?;
-            let from = entry.path();
-            let to = dst.join(entry.file_name());
-            if ft.is_dir() {
-                copy_dir(&from, &to)?;
-            } else {
-                // не перезаписываем пользовательские списки
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.ends_with("-user.txt") && to.exists() {
-                    continue;
-                }
-                std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
-            }
+    let version = src_version.unwrap_or_else(|| "2.0.0".into());
+    let rel = format!("versions/bundled-{}", zapret::store::sanitize_version(&version));
+    let target = runtime.join(&rel);
+    let staging_root = runtime.join("staging");
+    std::fs::create_dir_all(&staging_root).map_err(|e| e.to_string())?;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging = staging_root.join(format!("bundled-{}-{secs}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    copy_zapret_dir(&bundled_version, &staging).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&staging);
+        e
+    })?;
+
+    if target.exists()
+        && !(target.join("bin").join("winws2.exe").exists()
+            && target.join("strategies.json").exists())
+    {
+        std::fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+    }
+    if !target.exists() {
+        if let Err(e) = std::fs::rename(&staging, &target) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e.to_string());
         }
-        Ok(())
-    }
-    copy_dir(&bundled_version, &runtime)?;
-
-    // Заводской (bundled) указатель версии: без него проверка обновлений
-    // считает, что текущей версии нет, и предлагает «обновить» на ту же.
-    if zapret::store::current(&runtime).is_none() {
-        let version = src_version.clone().unwrap_or_else(|| "2.0.0".into());
-        let pointer = zapret::store::Pointer {
-            version,
-            dir: String::new(), // пустой dir = плоская раскладка (сам runtime)
-            sha256: String::new(),
-            installed_at: String::new(),
-            source: "bundled".into(),
-        };
-        let _ = zapret::store::write_pointer(&runtime, "current.json", &pointer);
+    } else {
+        let _ = std::fs::remove_dir_all(&staging);
     }
 
-    // пользовательские списки-заглушки
-    let lists = runtime.join("lists");
-    let _ = std::fs::create_dir_all(&lists);
-    if !lists.join("ipset-exclude-user.txt").exists() {
-        let _ = std::fs::write(lists.join("ipset-exclude-user.txt"), "203.0.113.113/32\n");
+    // Сохраняем правки пользовательских списков из прежней активной версии.
+    let old_dir = match zapret::store::current(&runtime) {
+        Some(p) => zapret::store::resolve_pointer_dir(&runtime, &p.dir),
+        None => runtime.clone(),
+    };
+    if old_dir.exists() && old_dir != target {
+        let _ = zapret::store::migrate_user_lists(&runtime, &old_dir, &target);
     }
-    if !lists.join("list-general-user.txt").exists() {
-        let _ = std::fs::write(
-            lists.join("list-general-user.txt"),
-            "# Never leave this file empty\ndomain.example.abc\n",
-        );
-    }
-    if !lists.join("list-exclude-user.txt").exists() {
-        let _ = std::fs::write(lists.join("list-exclude-user.txt"), "domain.example.abc\n");
+    ensure_zapret_user_list_stubs(&target);
+
+    let pointer = zapret::store::Pointer {
+        version,
+        dir: rel,
+        sha256: String::new(),
+        installed_at: String::new(),
+        source: "bundled".into(),
+    };
+    if let Err(e) = zapret::store::write_pointer(&runtime, "current.json", &pointer) {
+        let _ = std::fs::remove_dir_all(&target);
+        return Err(e);
     }
     Ok(())
 }
@@ -738,6 +857,11 @@ fn provision_zapret_assets() -> Result<(), String> {
 // ---------------------------------------------------------------- TG control
 
 async fn tg_start_impl(state: &AppState) -> Result<bool, String> {
+    let _op = state.tg_op_lock.lock().await;
+    tg_start_locked(state).await
+}
+
+async fn tg_start_locked(state: &AppState) -> Result<bool, String> {
     if *state.tg_running.lock().unwrap() {
         return Ok(true);
     }
@@ -774,8 +898,14 @@ async fn tg_start_impl(state: &AppState) -> Result<bool, String> {
     }
 }
 
-fn tg_stop_impl(state: &AppState) -> bool {
-    if let Some(mut h) = state.tg_handle.lock().unwrap().take() {
+async fn tg_stop_impl(state: &AppState) -> bool {
+    let _op = state.tg_op_lock.lock().await;
+    tg_stop_locked(state)
+}
+
+fn tg_stop_locked(state: &AppState) -> bool {
+    let handle = state.tg_handle.lock().unwrap().take();
+    if let Some(mut h) = handle {
         tg_core::server::stop_handle(&mut h);
     }
     *state.tg_running.lock().unwrap() = false;
@@ -786,7 +916,7 @@ fn tg_stop_impl(state: &AppState) -> bool {
 // ---------------------------------------------------------------- commands
 
 #[tauri::command]
-fn get_dashboard(state: State<'_, AppState>) -> Dashboard {
+async fn get_dashboard(state: State<'_, AppState>) -> Result<Dashboard, String> {
     let cfg = state.config.lock().unwrap().clone();
     let running = *state.tg_running.lock().unwrap();
     let stats_summary = if running {
@@ -799,9 +929,18 @@ fn get_dashboard(state: State<'_, AppState>) -> Dashboard {
     } else {
         None
     };
-    let mut zapret = zapret_status_impl();
+    let mut zapret = tokio::task::spawn_blocking(zapret_status_impl)
+        .await
+        .unwrap_or_else(|_| ZapretStatus {
+            service_state: "error".into(),
+            strategy_id: None,
+            detail: "не удалось проверить службу".into(),
+        });
     zapret.strategy_id = cfg.zapret_strategy.clone();
-    Dashboard {
+    let assets_version = tokio::task::spawn_blocking(zapret_assets_version)
+        .await
+        .unwrap_or(None);
+    Ok(Dashboard {
         platform: current_os().to_string(),
         features: platform_features(),
         tg: TgStatus {
@@ -814,8 +953,8 @@ fn get_dashboard(state: State<'_, AppState>) -> Dashboard {
         zapret,
         config: cfg,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        zapret_assets_version: zapret_assets_version(),
-    }
+        zapret_assets_version: assets_version,
+    })
 }
 
 #[tauri::command]
@@ -829,7 +968,7 @@ async fn tg_set_enabled(state: State<'_, AppState>, enabled: bool) -> Result<boo
     if enabled {
         tg_start_impl(&state).await
     } else {
-        Ok(tg_stop_impl(&state))
+        Ok(tg_stop_impl(&state).await)
     }
 }
 
@@ -888,6 +1027,7 @@ async fn tg_update_config(
             }
         }
     }
+    let _op = state.tg_op_lock.lock().await;
     let was_running = *state.tg_running.lock().unwrap();
     {
         let mut cfg = state.config.lock().unwrap();
@@ -928,8 +1068,8 @@ async fn tg_update_config(
     state.save();
     // Перезапуск при смене настроек, если прокси был запущен.
     if was_running {
-        tg_stop_impl(&state);
-        let _ = tg_start_impl(&state).await;
+        tg_stop_locked(&state);
+        let _ = tg_start_locked(&state).await;
     }
     Ok(())
 }
@@ -969,11 +1109,11 @@ fn service_installed() -> bool {
 }
 
 /// Вернуть службу в состояние до обновления: переустановить прежнюю или удалить.
-fn restore_service(was_installed: bool, args: &[String]) {
+async fn restore_service(was_installed: bool, args: &[String]) {
     if was_installed {
-        let _ = run_helper(args);
+        let _ = run_helper(args).await;
     } else {
-        let _ = run_helper(&["remove-service".to_string()]);
+        let _ = run_helper(&["remove-service".to_string()]).await;
     }
 }
 
@@ -983,6 +1123,7 @@ async fn zapret_apply_update(
     state: State<'_, AppState>,
     dry_run: Option<bool>,
 ) -> Result<String, String> {
+    let _op = state.zapret_op_lock.lock().await;
     let (mode, app_version, ipset_mode) = {
         let c = state.config.lock().unwrap();
         (
@@ -1042,12 +1183,14 @@ async fn zapret_apply_update(
 
     // Пересоздать службу на новой версии (UAC один раз).
     progress(zapret::update::Progress { stage: "service".into(), percent: 0, message: "Установка службы".into() });
-    let helper_ok = run_helper(&svc_args).is_ok();
+    let helper_ok = run_helper(&svc_args).await.is_ok();
     if !helper_ok {
         progress(zapret::update::Progress { stage: "rollback".into(), percent: 0, message: "Откат указателей".into() });
         let _ = zapret::store::restore_pointers(&root, &snapshot);
-        restore_service(service_was_installed, &svc_args);
-        let failed_dir = root.join("versions").join(format!("failed-{}", pointer.version));
+        restore_service(service_was_installed, &svc_args).await;
+        let failed_dir = root
+            .join("versions")
+            .join(format!("failed-{}", zapret::store::sanitize_version(&pointer.version)));
         let version_dir = root.join(&pointer.dir);
         if version_dir.exists() {
             let _ = std::fs::rename(&version_dir, &failed_dir);
@@ -1059,11 +1202,16 @@ async fn zapret_apply_update(
 
     // health-check до 10 секунд
     progress(zapret::update::Progress { stage: "health".into(), percent: 0, message: "Проверка службы".into() });
-    if !health_check_service() {
+    let healthy = tokio::task::spawn_blocking(health_check_service)
+        .await
+        .unwrap_or(false);
+    if !healthy {
         progress(zapret::update::Progress { stage: "rollback".into(), percent: 0, message: "Откат на предыдущую версию".into() });
         let _ = zapret::store::restore_pointers(&root, &snapshot);
-        restore_service(service_was_installed, &svc_args);
-        let failed_dir = root.join("versions").join(format!("failed-{}", pointer.version));
+        restore_service(service_was_installed, &svc_args).await;
+        let failed_dir = root
+            .join("versions")
+            .join(format!("failed-{}", zapret::store::sanitize_version(&pointer.version)));
         let version_dir = root.join(&pointer.dir);
         if version_dir.exists() {
             let _ = std::fs::rename(&version_dir, &failed_dir);
@@ -1080,9 +1228,11 @@ async fn zapret_apply_update(
 }
 
 #[tauri::command]
-fn zapret_rollback(state: State<'_, AppState>) -> Result<String, String> {
+async fn zapret_rollback(state: State<'_, AppState>) -> Result<String, String> {
+    let _op = state.zapret_op_lock.lock().await;
     let root = zapret::store::root_dir();
     let snapshot = zapret::store::snapshot_pointers(&root);
+    let was_installed = service_installed();
     let prev = zapret::update::rollback_pointers()?
         .ok_or_else(|| "нет предыдущей версии для отката".to_string())?;
 
@@ -1094,9 +1244,19 @@ fn zapret_rollback(state: State<'_, AppState>) -> Result<String, String> {
         .clone()
         .unwrap_or_else(|| "general".into());
     let args = install_args(&state.config.lock().unwrap(), &strategy);
-    if run_helper(&args).is_err() || !health_check_service() {
-        // восстановить снимок указателей
+    let helper_ok = run_helper(&args).await.is_ok();
+    let healthy = helper_ok
+        && tokio::task::spawn_blocking(health_check_service)
+            .await
+            .unwrap_or(false);
+    if !helper_ok || !healthy {
+        // восстановить снимок указателей и вернуть службу на прежнюю версию
         let _ = zapret::store::restore_pointers(&root, &snapshot);
+        if was_installed {
+            let _ = run_helper(&args).await;
+        } else {
+            let _ = run_helper(&["remove-service".to_string()]).await;
+        }
         return Err("откат не удался, указатели восстановлены".into());
     }
     state.push_log(format!("[zapret] откат на {}", prev.version));
@@ -1194,10 +1354,16 @@ fn update_app_settings(
 }
 
 #[tauri::command]
-fn zapret_status(state: State<'_, AppState>) -> ZapretStatus {
-    let mut s = zapret_status_impl();
+async fn zapret_status(state: State<'_, AppState>) -> Result<ZapretStatus, String> {
+    let mut s = tokio::task::spawn_blocking(zapret_status_impl)
+        .await
+        .unwrap_or_else(|_| ZapretStatus {
+            service_state: "error".into(),
+            strategy_id: None,
+            detail: "не удалось проверить службу".into(),
+        });
     s.strategy_id = state.config.lock().unwrap().zapret_strategy.clone();
-    s
+    Ok(s)
 }
 
 #[tauri::command]
@@ -1206,19 +1372,25 @@ fn get_strategies() -> Vec<StrategyInfo> {
 }
 
 #[tauri::command]
-fn zapret_apply(state: State<'_, AppState>, strategy_id: String) -> Result<(), String> {
+async fn zapret_apply(state: State<'_, AppState>, strategy_id: String) -> Result<(), String> {
     if current_os() != "windows" {
         return Err("zapret поддерживается только на Windows".into());
     }
     if !zapret::validate::is_valid_strategy_id(&strategy_id) {
         return Err(format!("некорректный идентификатор стратегии: {strategy_id}"));
     }
-    let valid = strategies_list().iter().any(|s| s.id == strategy_id);
+    let _op = state.zapret_op_lock.lock().await;
+    let sid = strategy_id.clone();
+    let valid = tokio::task::spawn_blocking(move || {
+        strategies_list().iter().any(|s| s.id == sid)
+    })
+    .await
+    .unwrap_or(false);
     if !valid {
         return Err(format!("неизвестная стратегия: {strategy_id}"));
     }
     let args = install_args(&state.config.lock().unwrap(), &strategy_id);
-    run_helper(&args)?;
+    run_helper(&args).await?;
     {
         let mut cfg = state.config.lock().unwrap();
         cfg.zapret_strategy = Some(strategy_id.clone());
@@ -1229,43 +1401,45 @@ fn zapret_apply(state: State<'_, AppState>, strategy_id: String) -> Result<(), S
 }
 
 #[tauri::command]
-fn zapret_remove_service(state: State<'_, AppState>) -> Result<(), String> {
+async fn zapret_remove_service(state: State<'_, AppState>) -> Result<(), String> {
     if current_os() != "windows" {
         return Err("zapret поддерживается только на Windows".into());
     }
-    run_helper(&["remove-service".to_string()])?;
+    let _op = state.zapret_op_lock.lock().await;
+    run_helper(&["remove-service".to_string()]).await?;
     state.push_log("[zapret] служба удалена".into());
     Ok(())
 }
 
-#[tauri::command]
-fn zapret_start_service() -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let status = hidden(Command::new("sc")).args(["start", SERVICE_NAME]).status();
+async fn sc_service_cmd(action: &'static str, err_msg: &'static str) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let status = hidden(Command::new("sc")).args([action, SERVICE_NAME]).status();
         match status {
             Ok(s) if s.success() => Ok(()),
-            Ok(_) => Err("не удалось запустить службу (возможно, нужны права администратора)".into()),
+            Ok(_) => Err(err_msg.to_string()),
             Err(e) => Err(e.to_string()),
         }
-    }
-    #[cfg(not(windows))]
-    { Err("только на Windows".into()) }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn zapret_stop_service() -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let status = hidden(Command::new("sc")).args(["stop", SERVICE_NAME]).status();
-        match status {
-            Ok(s) if s.success() => Ok(()),
-            Ok(_) => Err("не удалось остановить службу (возможно, нужны права администратора)".into()),
-            Err(e) => Err(e.to_string()),
-        }
+async fn zapret_start_service(state: State<'_, AppState>) -> Result<(), String> {
+    if current_os() != "windows" {
+        return Err("только на Windows".into());
     }
-    #[cfg(not(windows))]
-    { Err("только на Windows".into()) }
+    let _op = state.zapret_op_lock.lock().await;
+    sc_service_cmd("start", "не удалось запустить службу (возможно, нужны права администратора)").await
+}
+
+#[tauri::command]
+async fn zapret_stop_service(state: State<'_, AppState>) -> Result<(), String> {
+    if current_os() != "windows" {
+        return Err("только на Windows".into());
+    }
+    let _op = state.zapret_op_lock.lock().await;
+    sc_service_cmd("stop", "не удалось остановить службу (возможно, нужны права администратора)").await
 }
 
 #[tauri::command]
@@ -1336,9 +1510,11 @@ fn zapret_set_options(
 }
 
 #[tauri::command]
-fn get_diagnostics(state: State<'_, AppState>) -> Vec<DiagItem> {
+async fn get_diagnostics(state: State<'_, AppState>) -> Result<Vec<DiagItem>, String> {
     let port = state.config.lock().unwrap().tg.port;
-    diag_impl(port)
+    tokio::task::spawn_blocking(move || diag_impl(port))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]
@@ -1449,41 +1625,60 @@ fn get_logs(state: State<'_, AppState>) -> Vec<String> {
 }
 
 #[tauri::command]
-fn export_logs(state: State<'_, AppState>, path: String) -> Result<(), String> {
+async fn export_logs(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
     let logs = state.logs.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
-    std::fs::write(&path, logs).map_err(|e| e.to_string())
+    // Пишем только в выбранный системой каталог (Документы или лог-папку
+    // приложения), а не по произвольному пути из UI/рабочего каталога.
+    let dir = app
+        .path()
+        .document_dir()
+        .or_else(|_| app.path().app_log_dir())
+        .map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = dir.join(format!("nodus-logs-{secs}.txt"));
+    std::fs::write(&path, logs).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
-fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-        let name = "NODUS";
-        if enabled {
-            let val = format!("\"{}\"", exe.display());
-            let status = hidden(Command::new("reg"))
-                .args(["add", key, "/v", name, "/t", "REG_SZ", "/d", &val, "/f"])
-                .status()
-                .map_err(|e| e.to_string())?;
-            if !status.success() {
-                return Err("reg add failed".into());
+async fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+            let name = "NODUS";
+            if enabled {
+                let val = format!("\"{}\"", exe.display());
+                let status = hidden(Command::new("reg"))
+                    .args(["add", key, "/v", name, "/t", "REG_SZ", "/d", &val, "/f"])
+                    .status()
+                    .map_err(|e| e.to_string())?;
+                if !status.success() {
+                    return Err("reg add failed".into());
+                }
+            } else {
+                let _ = hidden(Command::new("reg"))
+                    .args(["delete", key, "/v", name, "/f"])
+                    .status();
             }
-        } else {
-            let _ = hidden(Command::new("reg"))
-                .args(["delete", key, "/v", name, "/f"])
-                .status();
+            Ok(())
         }
-        state.config.lock().unwrap().autostart = enabled;
-        state.save();
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (state, enabled);
-        Err("autostart поддерживается только на Windows".into())
-    }
+        #[cfg(not(windows))]
+        {
+            let _ = enabled;
+            Err("autostart поддерживается только на Windows".into())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    state.config.lock().unwrap().autostart = enabled;
+    state.save();
+    Ok(())
 }
 
 #[tauri::command]
@@ -1557,52 +1752,68 @@ fn open_main_window(app: &AppHandle) {
 }
 
 fn tray_toggle_tg(app: &AppHandle) {
-    let st = app.state::<AppState>();
-    let cur = *st.tg_running.lock().unwrap();
-    let enabled = !cur;
-    if enabled {
-        let _ = tg_stop_impl(&st);
-        let logs = st.logs.clone();
-        let cfg = st.config.lock().unwrap().tg.clone();
-        let app_owned = app.clone();
-        // запуск в фоне: команда async, из sync-контекста трея
-        tauri::async_runtime::spawn(async move {
-            let pc = match build_proxy_config(&cfg) {
-                Ok(p) => p,
-                Err(e) => {
-                    push_log_arc(&logs, format!("[tg] ошибка конфига: {e}"));
-                    return;
-                }
-            };
-            let sink: Arc<dyn tg_core::server::LogSink> = Arc::new(UiLogSink { logs: logs.clone() });
-            match tg_core::server::serve(pc, sink).await {
-                Ok(handle) => {
-                    let st = app_owned.state::<AppState>();
-                    *st.tg_handle.lock().unwrap() = Some(handle);
-                    *st.tg_running.lock().unwrap() = true;
-                    push_log_arc(&logs, "[tg] прокси запущен (трей)".into());
-                }
-                Err(e) => push_log_arc(&logs, format!("[tg] ошибка запуска: {e}")),
+    let app_owned = app.clone();
+    // запуск в фоне: команда async, из sync-контекста трея
+    tauri::async_runtime::spawn(async move {
+        let st = app_owned.state::<AppState>();
+        let enabled = !*st.tg_running.lock().unwrap();
+        if enabled {
+            if let Err(e) = tg_start_impl(&st).await {
+                st.push_log(format!("[tg] трей: ошибка запуска: {e}"));
             }
-        });
-    } else {
-        tg_stop_impl(&st);
-    }
+        } else {
+            let _ = tg_stop_impl(&st).await;
+        }
+    });
+}
+
+fn tray_toggle_zapret(app: &AppHandle) {
+    let app_owned = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let st = app_owned.state::<AppState>();
+        let _op = st.zapret_op_lock.lock().await;
+        let res = tokio::task::spawn_blocking(|| -> Result<(), String> {
+            let status = zapret_status_impl();
+            let action = if status.service_state == "running" {
+                "stop"
+            } else {
+                "start"
+            };
+            let ok = hidden(Command::new("sc"))
+                .args([action, SERVICE_NAME])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                Ok(())
+            } else {
+                Err(format!("sc {action} failed"))
+            }
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(e) = res {
+            st.push_log(format!("[zapret] трей: {e}"));
+        }
+    });
 }
 
 fn tray_copy_link(app: &AppHandle) {
-    let st = app.state::<AppState>();
     let link = {
+        let st = app.state::<AppState>();
         let cfg = st.config.lock().unwrap();
         tg_link_for(&cfg.tg)
     };
     #[cfg(windows)]
-    {
-        let _ = hidden(Command::new("powershell"))
-            .args(["-NoProfile", "-Command", "Set-Clipboard -Value $env:NODUS_LINK"])
-            .env("NODUS_LINK", link)
-            .status();
-    }
+    tauri::async_runtime::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            hidden(Command::new("powershell"))
+                .args(["-NoProfile", "-Command", "Set-Clipboard -Value $env:NODUS_LINK"])
+                .env("NODUS_LINK", link)
+                .status()
+        })
+        .await;
+    });
     #[cfg(not(windows))]
     {
         let _ = link;
@@ -1684,14 +1895,20 @@ pub fn run() {
             // конфиг
             if let Ok(dir) = app.path().app_config_dir() {
                 let path = dir.join("config.json");
-                let mut cfg = AppConfig::load_from(&path);
+                let (mut cfg, can_overwrite) = AppConfig::load_or_backup(&path);
                 if cfg.platform.is_none() {
                     cfg.platform = Some(current_os().to_string());
                 }
                 let st = app.state::<AppState>();
                 *st.config_path.lock().unwrap() = Some(path.clone());
                 *st.config.lock().unwrap() = cfg.clone();
-                let _ = cfg.save_to(&path);
+                if can_overwrite {
+                    let _ = cfg.save_to(&path);
+                } else {
+                    // Битый config.json уже сохранён в резервную копию;
+                    // не затираем оригинал дефолтами до действий пользователя.
+                    st.push_log("[config] повреждённый config.json сохранён в резервную копию".into());
+                }
             }
 
             // фоновая проверка обновлений zapret (не чаще раза в 24 ч)
@@ -1758,18 +1975,7 @@ pub fn run() {
                     }
                     "open" => open_main_window(app),
                     "tg_toggle" => tray_toggle_tg(app),
-                    "zapret_toggle" => {
-                        let st = app.state::<AppState>();
-                        let status = zapret_status_impl();
-                        let res = if status.service_state == "running" {
-                            hidden(Command::new("sc")).args(["stop", SERVICE_NAME]).status().map(|s| if s.success() { Ok(()) } else { Err("sc stop failed".into()) }).unwrap_or_else(|e| Err(e.to_string()))
-                        } else {
-                            hidden(Command::new("sc")).args(["start", SERVICE_NAME]).status().map(|s| if s.success() { Ok(()) } else { Err("sc start failed".into()) }).unwrap_or_else(|e| Err(e.to_string()))
-                        };
-                        if let Err(e) = res {
-                            st.push_log(format!("[zapret] трей: {e}"));
-                        }
-                    }
+                    "zapret_toggle" => tray_toggle_zapret(app),
                     "tg_copy" => tray_copy_link(app),
                     _ => {}
                 })
@@ -1792,30 +1998,28 @@ pub fn run() {
                 (c.tg_enabled_on_start, c.zapret_enabled_on_start)
             };
             if tg_on {
-                let logs = st.logs.clone();
-                let view = st.config.lock().unwrap().tg.clone();
                 let app_owned = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Ok(pc) = build_proxy_config(&view) {
-                        let sink: Arc<dyn tg_core::server::LogSink> =
-                            Arc::new(UiLogSink { logs: logs.clone() });
-                        match tg_core::server::serve(pc, sink).await {
-                            Ok(handle) => {
-                                let st = app_owned.state::<AppState>();
-                                *st.tg_handle.lock().unwrap() = Some(handle);
-                                *st.tg_running.lock().unwrap() = true;
-                                push_log_arc(&logs, "[tg] прокси запущен при старте".into());
-                            }
-                            Err(e) => push_log_arc(&logs, format!("[tg] старт: {e}")),
-                        }
+                    let st = app_owned.state::<AppState>();
+                    if let Err(e) = tg_start_impl(&st).await {
+                        st.push_log(format!("[tg] старт: {e}"));
                     }
                 });
             }
             if zapret_on {
-                let status = zapret_status_impl();
-                if status.service_state == "stopped" {
-                    let _ = hidden(Command::new("sc")).args(["start", SERVICE_NAME]).status();
-                }
+                let app_owned = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = app_owned.state::<AppState>();
+                    let _op = st.zapret_op_lock.lock().await;
+                    let _ = tokio::task::spawn_blocking(|| {
+                        if zapret_status_impl().service_state == "stopped" {
+                            let _ = hidden(Command::new("sc"))
+                                .args(["start", SERVICE_NAME])
+                                .status();
+                        }
+                    })
+                    .await;
+                });
             }
 
             Ok(())
@@ -1882,6 +2086,61 @@ mod log_rotation_tests {
         rotate_log_if_needed(&path, 100);
         assert!(path.exists());
         assert!(!dir.join("nodus.log.1").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::AppConfig;
+    use std::fs;
+
+    fn tmp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("nodus-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn corrupt_config_is_backed_up_and_not_overwritten() {
+        let dir = tmp_dir("cfg-corrupt");
+        let path = dir.join("config.json");
+        fs::write(&path, "{not valid json").unwrap();
+        let (cfg, can_overwrite) = AppConfig::load_or_backup(&path);
+        assert!(!can_overwrite);
+        assert_eq!(cfg.tg.port, AppConfig::default().tg.port);
+        // оригинал не затёрт дефолтами
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{not valid json");
+        let backup = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(backup.is_some(), "corrupt config must be backed up");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_config_is_defaults_and_writable() {
+        let dir = tmp_dir("cfg-missing");
+        let path = dir.join("config.json");
+        let (cfg, can_overwrite) = AppConfig::load_or_backup(&path);
+        assert!(can_overwrite);
+        assert_eq!(cfg.tg.port, AppConfig::default().tg.port);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_config_roundtrips() {
+        let dir = tmp_dir("cfg-valid");
+        let path = dir.join("config.json");
+        let mut cfg = AppConfig::default();
+        cfg.tg.port = 12345;
+        cfg.save_to(&path).unwrap();
+        let (loaded, can_overwrite) = AppConfig::load_or_backup(&path);
+        assert!(can_overwrite);
+        assert_eq!(loaded.tg.port, 12345);
         let _ = fs::remove_dir_all(&dir);
     }
 }

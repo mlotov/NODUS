@@ -218,6 +218,9 @@ function setStatus(text: string) {
 let current: Dashboard | null = null;
 let strategies: StrategyInfo[] = [];
 let appUpdateChecked = false;
+let dirtyZapret = false;
+let dirtyTg = false;
+let dirtySettings = false;
 
 function el<T extends HTMLElement>(sel: string): T {
   return document.querySelector<T>(sel)!;
@@ -258,36 +261,40 @@ async function refresh() {
       ? "Windows: служба NodusZapret + winws2/WinDivert, стратегии из strategies.json."
       : "zapret доступен только на Windows.";
 
-    // форма zapret
-    el<HTMLSelectElement>("#game-filter-mode").value = d.config.game_filter_mode;
-    el<HTMLSelectElement>("#ipset-mode").value = d.config.ipset_filter_mode;
-    el<HTMLSelectElement>("#youtube-ws-mode").value = d.config.youtube_ws_mode;
-    el<HTMLInputElement>("#game-tcp-range").value = d.config.game_filter_tcp_range;
-    el<HTMLInputElement>("#game-udp-range").value = d.config.game_filter_udp_range;
+    // Несохранённые правки форм не затираем фоновыми refresh (после тоглов и т.п.).
+    if (!dirtyZapret) {
+      el<HTMLSelectElement>("#game-filter-mode").value = d.config.game_filter_mode;
+      el<HTMLSelectElement>("#ipset-mode").value = d.config.ipset_filter_mode;
+      el<HTMLSelectElement>("#youtube-ws-mode").value = d.config.youtube_ws_mode;
+      el<HTMLInputElement>("#game-tcp-range").value = d.config.game_filter_tcp_range;
+      el<HTMLInputElement>("#game-udp-range").value = d.config.game_filter_udp_range;
+    }
 
-    // форма TG
-    el<HTMLInputElement>("#tg-host").value = d.config.tg.host;
-    el<HTMLInputElement>("#tg-port").value = String(d.config.tg.port);
-    el<HTMLInputElement>("#tg-secret").value = d.config.tg.secret;
-    el<HTMLInputElement>("#tg-pool").value = String(d.config.tg.pool_size);
-    el<HTMLInputElement>("#tg-cf").checked = d.config.tg.fallback_cfproxy;
-    el<HTMLInputElement>("#tg-h2").checked = d.config.tg.cfproxy_h2_media;
-    el<HTMLInputElement>("#tg-insecure").checked = d.config.tg.disable_secure;
-    el<HTMLInputElement>("#tg-testdc").checked = d.config.tg.force_test_dc;
-    el<HTMLInputElement>("#tg-pp").checked = d.config.tg.proxy_protocol;
-    el<HTMLInputElement>("#tg-faketls").value = d.config.tg.fake_tls_domain;
-    el<HTMLTextAreaElement>("#tg-dc-redirects").value = d.config.tg.dc_redirects.join("\n");
-    el<HTMLTextAreaElement>("#tg-cf-domains").value = d.config.tg.cfproxy_user_domains.join("\n");
-    el<HTMLTextAreaElement>("#tg-cf-workers").value = d.config.tg.cfproxy_worker_domains.join("\n");
+    if (!dirtyTg) {
+      el<HTMLInputElement>("#tg-host").value = d.config.tg.host;
+      el<HTMLInputElement>("#tg-port").value = String(d.config.tg.port);
+      el<HTMLInputElement>("#tg-secret").value = d.config.tg.secret;
+      el<HTMLInputElement>("#tg-pool").value = String(d.config.tg.pool_size);
+      el<HTMLInputElement>("#tg-cf").checked = d.config.tg.fallback_cfproxy;
+      el<HTMLInputElement>("#tg-h2").checked = d.config.tg.cfproxy_h2_media;
+      el<HTMLInputElement>("#tg-insecure").checked = d.config.tg.disable_secure;
+      el<HTMLInputElement>("#tg-testdc").checked = d.config.tg.force_test_dc;
+      el<HTMLInputElement>("#tg-pp").checked = d.config.tg.proxy_protocol;
+      el<HTMLInputElement>("#tg-faketls").value = d.config.tg.fake_tls_domain;
+      el<HTMLTextAreaElement>("#tg-dc-redirects").value = d.config.tg.dc_redirects.join("\n");
+      el<HTMLTextAreaElement>("#tg-cf-domains").value = d.config.tg.cfproxy_user_domains.join("\n");
+      el<HTMLTextAreaElement>("#tg-cf-workers").value = d.config.tg.cfproxy_worker_domains.join("\n");
+    }
     el("#tg-link-preview").textContent = d.tg.link;
     el("#tg-link-preview").title = d.tg.link;
 
-    // настройки
-    el<HTMLInputElement>("#set-tg-start").checked = d.config.tg_enabled_on_start;
-    el<HTMLInputElement>("#set-zapret-start").checked = d.config.zapret_enabled_on_start;
-    el<HTMLInputElement>("#set-stop-zapret").checked = d.config.stop_zapret_on_exit;
-    el<HTMLInputElement>("#set-check-updates").checked = d.config.check_updates_on_start;
-    el<HTMLSelectElement>("#set-update-source").value = d.config.zapret_update_source;
+    if (!dirtySettings) {
+      el<HTMLInputElement>("#set-tg-start").checked = d.config.tg_enabled_on_start;
+      el<HTMLInputElement>("#set-zapret-start").checked = d.config.zapret_enabled_on_start;
+      el<HTMLInputElement>("#set-stop-zapret").checked = d.config.stop_zapret_on_exit;
+      el<HTMLInputElement>("#set-check-updates").checked = d.config.check_updates_on_start;
+      el<HTMLSelectElement>("#set-update-source").value = d.config.zapret_update_source;
+    }
 
     setStatus("обновлено");
     await loadStrategies();
@@ -304,7 +311,7 @@ async function loadStrategies() {
   try {
     strategies = await api.getStrategies();
     const sel = el<HTMLSelectElement>("#strategy-select");
-    const cur = current?.config.zapret_strategy ?? sel.value;
+    const cur = dirtyZapret ? sel.value : (current?.config.zapret_strategy ?? sel.value);
     sel.innerHTML = strategies
       .map((s) => `<option value="${esc(s.id)}">${esc(s.id)}</option>`)
       .join("");
@@ -313,6 +320,17 @@ async function loadStrategies() {
     /* ignore */
   }
 }
+
+function markDirty(selector: string, skipIds: string[], set: () => void) {
+  document.querySelectorAll<HTMLElement>(`${selector} input, ${selector} select, ${selector} textarea`).forEach((node) => {
+    if (skipIds.includes(node.id)) return;
+    node.addEventListener("input", set);
+    node.addEventListener("change", set);
+  });
+}
+markDirty('[data-view="zapret"]', [], () => { dirtyZapret = true; });
+markDirty('[data-view="telegram"]', ["tg-enabled"], () => { dirtyTg = true; });
+markDirty('[data-view="settings"]', ["autostart"], () => { dirtySettings = true; });
 
 // --- вкладки ---
 document.querySelectorAll<HTMLButtonElement>("#tabs button").forEach((btn) => {
@@ -393,6 +411,7 @@ el("#zapret-apply").addEventListener("click", async () => {
       ipsetFilterMode: el<HTMLSelectElement>("#ipset-mode").value,
     });
     await api.zapretApply(strategy);
+    dirtyZapret = false;
     setStatus("стратегия применена");
   } catch (e) {
     setStatus(String(e));
@@ -521,6 +540,7 @@ el("#tg-secret-gen").addEventListener("click", async () => {
   if (!confirm("Сгенерировать новый секрет? Старая ссылка перестанет работать.")) return;
   try {
     el<HTMLInputElement>("#tg-secret").value = await api.tgGenerateSecret();
+    dirtyTg = true;
     setStatus("секрет сгенерирован — сохраните настройки");
   } catch (e) {
     setStatus(String(e));
@@ -545,6 +565,7 @@ el("#tg-save").addEventListener("click", async () => {
       cfproxyWorkerDomains: splitLines(el<HTMLTextAreaElement>("#tg-cf-workers").value),
       dcRedirects: splitLines(el<HTMLTextAreaElement>("#tg-dc-redirects").value),
     });
+    dirtyTg = false;
     setStatus("настройки TG сохранены");
   } catch (e) {
     setStatus(String(e));
@@ -562,6 +583,7 @@ el("#settings-save").addEventListener("click", async () => {
       checkUpdatesOnStart: el<HTMLInputElement>("#set-check-updates").checked,
       zapretUpdateSource: el<HTMLSelectElement>("#set-update-source").value,
     });
+    dirtySettings = false;
     setStatus("настройки сохранены");
   } catch (e) {
     setStatus(String(e));
@@ -582,10 +604,8 @@ async function refreshLogs() {
 }
 el("#logs-refresh").addEventListener("click", () => void refreshLogs());
 el("#logs-export").addEventListener("click", async () => {
-  const path = prompt("Куда сохранить журнал?", "nodus-logs.txt");
-  if (!path) return;
   try {
-    await api.exportLogs(path);
+    const path = await api.exportLogs();
     setStatus(`журнал сохранён: ${path}`);
   } catch (e) {
     setStatus(String(e));

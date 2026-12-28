@@ -254,7 +254,185 @@ fn enable_tcp_timestamps() {
     ]));
 }
 
-/// Пересоздать службу на указанном каталоге версии.
+/// BINARY_PATH_NAME из вывода `sc qc` (нужен для отката к прежней службе).
+fn parse_sc_qc_bin_path(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let upper = line.to_ascii_uppercase();
+        if upper.contains("BINARY_PATH_NAME") {
+            let rest = line.get("BINARY_PATH_NAME".len()..)?;
+            let val = rest.trim_start().strip_prefix(':')?.trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn sc_query_output() -> Option<String> {
+    let mut cmd = Command::new("sc");
+    let out = hidden(&mut cmd).args(["query", SERVICE_NAME]).output().ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        None
+    }
+}
+
+fn service_bin_path() -> Option<String> {
+    let mut cmd = Command::new("sc");
+    let out = hidden(&mut cmd).args(["qc", SERVICE_NAME]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_sc_qc_bin_path(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn service_strategy() -> Option<String> {
+    let mut cmd = Command::new("reg");
+    let out = hidden(&mut cmd)
+        .args([
+            "query",
+            &format!("HKLM\\SYSTEM\\CurrentControlSet\\Services\\{SERVICE_NAME}"),
+            "/v",
+            STRATEGY_REG_VALUE,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(pos) = line.find("REG_SZ") {
+            let val = line[pos + "REG_SZ".len()..].trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn wait_service_stopped(timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match sc_query_output() {
+            None => return true,
+            Some(text) if text.contains("STOPPED") => return true,
+            _ => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+fn wait_service_gone(timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if sc_query_output().is_none() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+fn create_service(bin_path: &str, strategy: &str) -> bool {
+    let status = run(Command::new("sc").args([
+        "create",
+        SERVICE_NAME,
+        "binPath=",
+        bin_path,
+        "DisplayName=",
+        SERVICE_DISPLAY,
+        "start=",
+        "auto",
+    ]));
+    if !status.success() {
+        return false;
+    }
+    let _ = run_quiet(Command::new("sc").args(["description", SERVICE_NAME, SERVICE_DESC]));
+    let _ = run_quiet(Command::new("sc").args(["sdset", SERVICE_NAME, SERVICE_SDDL]));
+    let _ = run_quiet(Command::new("reg").args([
+        "add",
+        &format!("HKLM\\SYSTEM\\CurrentControlSet\\Services\\{SERVICE_NAME}"),
+        "/v",
+        STRATEGY_REG_VALUE,
+        "/t",
+        "REG_SZ",
+        "/d",
+        strategy,
+        "/f",
+    ]));
+    true
+}
+
+fn start_service() -> bool {
+    run(Command::new("sc").args(["start", SERVICE_NAME])).success()
+}
+
+/// Остановить, удалить и дождаться исчезновения службы.
+fn remove_service_and_wait(stop_timeout: std::time::Duration, gone_timeout: std::time::Duration) -> bool {
+    if sc_query_output().is_some() {
+        let _ = run_quiet(Command::new("sc").args(["stop", SERVICE_NAME]));
+        if !wait_service_stopped(stop_timeout) {
+            return false;
+        }
+        let _ = run_quiet(Command::new("sc").args(["delete", SERVICE_NAME]));
+    }
+    wait_service_gone(gone_timeout)
+}
+
+/// Запретить обычным пользователям изменять код/скрипты/шаблоны службы,
+/// работающей от SYSTEM (ProgramData по умолчанию доступен на запись всем).
+fn lock_version_acl(runtime: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut targets: Vec<PathBuf> = Vec::new();
+        for name in ["bin", "lua", "files", "utils", "init.d"] {
+            let p = runtime.join(name);
+            if p.exists() {
+                targets.push(p);
+            }
+        }
+        let strategies = runtime.join("strategies.json");
+        if strategies.exists() {
+            targets.push(strategies);
+        }
+        for target in targets {
+            let mut cmd = Command::new("icacls");
+            let status = hidden(&mut cmd)
+                .arg(&target)
+                .args([
+                    "/inheritance:r",
+                    "/grant:r",
+                    "*S-1-5-18:(OI)(CI)F",
+                    "*S-1-5-32-544:(OI)(CI)F",
+                    "*S-1-5-32-545:(OI)(CI)RX",
+                    "/T",
+                    "/C",
+                    "/Q",
+                ])
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err(format!("icacls failed for {}", target.display()));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = runtime;
+    }
+    Ok(())
+}
+
+/// Пересоздать службу на указанном каталоге версии с откатом при ошибке.
 fn install_service(
     runtime: &Path,
     strategy: &str,
@@ -284,22 +462,39 @@ fn install_service(
 
     let args_str = substitute(&template, game_tcp, game_udp, ytw_mode);
 
-    // Останавливаем и удаляем прежнюю службу.
-    let _ = run_quiet(Command::new("sc").args(["stop", SERVICE_NAME]));
-    let _ = run_quiet(Command::new("sc").args(["delete", SERVICE_NAME]));
-    // Дожидаемся исчезновения службы (до 5 с), чтобы sc create не падал
-    // с «service already exists».
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        let gone = Command::new("sc")
-            .args(["query", SERVICE_NAME])
-            .output()
-            .map(|o| !o.status.success())
-            .unwrap_or(true);
-        if gone {
-            break;
+    // Снимок прежней службы для отката, если новая не создастся/не запустится.
+    let had_old = sc_query_output().is_some();
+    let old_bin = service_bin_path();
+    if had_old && old_bin.is_none() {
+        eprintln!("cannot read previous service binary path");
+        return 1;
+    }
+    let old_strategy = service_strategy().unwrap_or_else(|| strategy.to_string());
+
+    let rollback = |old_bin: &Option<String>| {
+        let _ = remove_service_and_wait(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(15),
+        );
+        if let Some(old_bin) = old_bin {
+            if create_service(old_bin, &old_strategy) {
+                let _ = start_service();
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(250));
+    };
+
+    if !remove_service_and_wait(
+        std::time::Duration::from_secs(20),
+        std::time::Duration::from_secs(20),
+    ) {
+        eprintln!("previous service did not stop/delete in time");
+        return 1;
+    }
+
+    if let Err(e) = lock_version_acl(runtime) {
+        eprintln!("acl lockdown failed: {e}");
+        rollback(&old_bin);
+        return 1;
     }
 
     // binPath: "C:\...\bin\winws2.exe" --chdir <args>
@@ -312,43 +507,20 @@ fn install_service(
     // кавычки доходят до SCM буквально.
     let bin_path = format!("\"{}\" --chdir {}", bin.display(), args_str);
 
-    let status = run(Command::new("sc").args([
-        "create",
-        SERVICE_NAME,
-        "binPath=",
-        &bin_path,
-        "DisplayName=",
-        SERVICE_DISPLAY,
-        "start=",
-        "auto",
-    ]));
-    if !status.success() {
+    if !create_service(&bin_path, strategy) {
         eprintln!("sc create failed");
+        rollback(&old_bin);
         return 1;
     }
 
-    let _ = run_quiet(Command::new("sc").args(["description", SERVICE_NAME, SERVICE_DESC]));
-    let _ = run_quiet(Command::new("sc").args(["sdset", SERVICE_NAME, SERVICE_SDDL]));
-    let _ = run_quiet(Command::new("reg").args([
-        "add",
-        &format!("HKLM\\System\\CurrentControlSet\\Services\\{SERVICE_NAME}"),
-        "/v",
-        STRATEGY_REG_VALUE,
-        "/t",
-        "REG_SZ",
-        "/d",
-        strategy,
-        "/f",
-    ]));
-
     enable_tcp_timestamps();
 
-    let status = run(Command::new("sc").args(["start", SERVICE_NAME]));
-    if status.success() {
-        0
-    } else {
-        1
+    if !start_service() {
+        eprintln!("sc start failed");
+        rollback(&old_bin);
+        return 1;
     }
+    0
 }
 
 fn main() {
@@ -399,10 +571,13 @@ fn main() {
             std::process::exit(if status.success() { 0 } else { 1 });
         }
         "remove-service" => {
-            let _ = run_quiet(Command::new("sc").args(["stop", SERVICE_NAME]));
+            // WinDivert — общий драйвер, его могут использовать другие программы;
+            // удаляем только собственную службу.
+            if sc_query_output().is_some() {
+                let _ = run_quiet(Command::new("sc").args(["stop", SERVICE_NAME]));
+                let _ = wait_service_stopped(std::time::Duration::from_secs(20));
+            }
             let status = run(Command::new("sc").args(["delete", SERVICE_NAME]));
-            let _ = run_quiet(Command::new("sc").args(["stop", "WinDivert"]));
-            let _ = run_quiet(Command::new("sc").args(["delete", "WinDivert"]));
             std::process::exit(if status.success() { 0 } else { 1 });
         }
         "install-service" => {
@@ -454,5 +629,23 @@ fn main() {
             eprintln!("unknown subcommand: {cmd}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_binary_path_name_from_sc_qc() {
+        let sample = "SERVICE_NAME: NodusZapret\r\n\
+TYPE               : 10  WIN32_OWN_PROCESS\r\n\
+BINARY_PATH_NAME   : \"C:\\ProgramData\\NODUS\\zapret\\versions\\2.0.0-abc\\bin\\winws2.exe\" --chdir --wf-tcp=80,443\r\n\
+DISPLAY_NAME       : NODUS Zapret\r\n";
+        assert_eq!(
+            parse_sc_qc_bin_path(sample).as_deref(),
+            Some("\"C:\\ProgramData\\NODUS\\zapret\\versions\\2.0.0-abc\\bin\\winws2.exe\" --chdir --wf-tcp=80,443")
+        );
+        assert_eq!(parse_sc_qc_bin_path("no path here"), None);
     }
 }

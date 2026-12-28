@@ -48,24 +48,23 @@ impl AesCtrStream {
 
     /// CTR симметричен: один метод и для encrypt, и для decrypt.
     pub fn update(&mut self, data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(data.len());
-        for &byte in data {
-            if self.pos >= 16 {
-                self.next_block();
-            }
-            out.push(byte ^ self.keystream[self.pos]);
-            self.pos += 1;
-        }
+        let mut out = data.to_vec();
+        self.update_in_place(&mut out);
         out
     }
 
     pub fn update_in_place(&mut self, data: &mut [u8]) {
-        for byte in data.iter_mut() {
+        let mut off = 0usize;
+        while off < data.len() {
             if self.pos >= 16 {
                 self.next_block();
             }
-            *byte ^= self.keystream[self.pos];
-            self.pos += 1;
+            let take = (16 - self.pos).min(data.len() - off);
+            for i in 0..take {
+                data[off + i] ^= self.keystream[self.pos + i];
+            }
+            self.pos += take;
+            off += take;
         }
     }
 }

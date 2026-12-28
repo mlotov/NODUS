@@ -100,10 +100,39 @@ pub fn previous(root: &Path) -> Option<Pointer> {
     read_pointer(root, "previous.json")
 }
 
+/// Безопасный компонент имени версии: только `[A-Za-z0-9._-]`, без `..`.
+pub fn sanitize_version(version: &str) -> String {
+    let mut out = String::new();
+    for ch in version.chars() {
+        if !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')) {
+            continue;
+        }
+        if ch == '.' && (out.is_empty() || out.ends_with('.')) {
+            continue;
+        }
+        out.push(ch);
+    }
+    let out = out.trim_matches('.').to_string();
+    if out.is_empty() {
+        "0.0.0".into()
+    } else {
+        out.chars().take(64).collect()
+    }
+}
+
 /// Каталог версии: `versions/<version>-<hash8>`.
 pub fn version_dir_name(version: &str, sha256: &str) -> String {
-    let hash8: String = sha256.chars().take(8).collect();
-    format!("versions/{version}-{hash8}")
+    let safe = sanitize_version(version);
+    let hash8: String = sha256
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(8)
+        .collect();
+    if hash8.is_empty() {
+        format!("versions/{safe}")
+    } else {
+        format!("versions/{safe}-{hash8}")
+    }
 }
 
 /// Файлы пользовательских списков, которые переживают обновление.
@@ -280,6 +309,14 @@ mod tests {
             version_dir_name("2.0.0", "d684dd566ff286a4"),
             "versions/2.0.0-d684dd56"
         );
+    }
+
+    #[test]
+    fn version_dir_name_rejects_traversal() {
+        assert_eq!(version_dir_name("../../evil", "abcd"), "versions/evil-abcd");
+        assert_eq!(version_dir_name("..\\..\\x:y", "zzzz"), "versions/xy");
+        assert_eq!(version_dir_name("..", "1234"), "versions/0.0.0-1234");
+        assert_eq!(version_dir_name("2.0.0", "../../bad"), "versions/2.0.0-bad");
     }
 
     #[test]

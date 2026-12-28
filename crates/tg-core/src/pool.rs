@@ -91,7 +91,7 @@ impl WsPool {
         None
     }
 
-    fn schedule_refill(
+    pub fn schedule_refill(
         self: &Arc<Self>,
         key: PoolKey,
         target_ip: String,

@@ -8,10 +8,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::stream::{FuturesOrdered, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
 
 use crate::consts::{PROTO_TAG_ABRIDGED, PROTO_TAG_INTERMEDIATE, PROTO_TAG_SECURE};
-use crate::crypto::CryptoCtx;
+use crate::crypto::{AesCtrStream, CryptoCtx};
 use crate::handshake::Proto;
 use crate::pool::Balancer;
 use crate::server::{LogLevel, LogSink};
@@ -20,7 +22,9 @@ use crate::stats::ProxyStats;
 pub const MAX_PACKET: usize = 4 * 1024 * 1024;
 pub const MAX_PLAIN_PADDING: usize = 256;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-pub const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const PREFLIGHT_BUDGET: Duration = Duration::from_secs(8);
+const MAX_IN_FLIGHT: usize = 8;
 
 fn proto_tag(proto: Proto) -> [u8; 4] {
     match proto {
@@ -34,14 +38,14 @@ fn proto_tag(proto: Proto) -> [u8; 4] {
 /// Возвращает (тело пакета, quick_ack).
 pub async fn read_packet<R: AsyncReadExt + Unpin>(
     reader: &mut R,
-    ctx: &mut CryptoCtx,
+    clt_dec: &mut AesCtrStream,
     proto: Proto,
 ) -> Result<(Vec<u8>, bool), String> {
     let tag = proto_tag(proto);
 
     async fn plain<R: AsyncReadExt + Unpin>(
         reader: &mut R,
-        ctx: &mut CryptoCtx,
+        clt_dec: &mut AesCtrStream,
         count: usize,
     ) -> Result<Vec<u8>, String> {
         let mut buf = vec![0u8; count];
@@ -49,20 +53,20 @@ pub async fn read_packet<R: AsyncReadExt + Unpin>(
             .read_exact(&mut buf)
             .await
             .map_err(|e| format!("read: {e}"))?;
-        Ok(ctx.clt_dec.update(&buf))
+        Ok(clt_dec.update(&buf))
     }
 
     let (quick, length) = if tag == PROTO_TAG_ABRIDGED {
-        let first = plain(reader, ctx, 1).await?[0];
+        let first = plain(reader, clt_dec, 1).await?[0];
         let quick = first & 0x80 != 0;
         let mut words = (first & 0x7F) as usize;
         if words == 0x7F {
-            let b = plain(reader, ctx, 3).await?;
+            let b = plain(reader, clt_dec, 3).await?;
             words = (b[0] as usize) | ((b[1] as usize) << 8) | ((b[2] as usize) << 16);
         }
         (quick, words * 4)
     } else {
-        let b = plain(reader, ctx, 4).await?;
+        let b = plain(reader, clt_dec, 4).await?;
         let value = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         (value & 0x8000_0000 != 0, (value & 0x7FFF_FFFF) as usize)
     };
@@ -72,7 +76,7 @@ pub async fn read_packet<R: AsyncReadExt + Unpin>(
         return Err(format!("native packet length outside supported range: {length}"));
     }
 
-    let mut body = plain(reader, ctx, length).await?;
+    let mut body = plain(reader, clt_dec, length).await?;
 
     if tag == PROTO_TAG_SECURE {
         let (packet_length, max_padding) = if body.len() >= 20 && body[..8] == [0u8; 8] {
@@ -184,91 +188,181 @@ pub fn build_http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Найти рабочий H2-хост для DC (preflight HEAD /api → HTTP/2).
-pub async fn pick_host(dc: i32, balancer: &Arc<Balancer>, log: &Arc<dyn LogSink>) -> Option<String> {
-    let http = build_http_client().ok()?;
+/// Найти рабочий H2-хост для DC: параллельный preflight HEAD /api → HTTP/2
+/// с общим дедлайном, чтобы перебор доменов не растягивался на минуты.
+pub async fn pick_host(
+    dc: i32,
+    http: &reqwest::Client,
+    balancer: &Arc<Balancer>,
+    log: &Arc<dyn LogSink>,
+) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + PREFLIGHT_BUDGET;
+    let mut probes = FuturesOrdered::new();
     for base in balancer.get_domains_for_dc(dc) {
         let host = format!("kws{dc}.{base}");
         let url = format!("https://{host}/api");
-        match tokio::time::timeout(PREFLIGHT_TIMEOUT, http.head(&url).send()).await {
-            Ok(Ok(resp)) => {
-                let ok_status = resp.status().is_success()
-                    || matches!(resp.status().as_u16(), 405 | 501);
-                if resp.version() == reqwest::Version::HTTP_2 && ok_status {
-                    balancer.update_domain_for_dc(dc, &base);
-                    log.log(LogLevel::Info, format!("H2 lane ready host={host}"));
-                    return Some(host);
+        let http = http.clone();
+        let log = log.clone();
+        probes.push_back(async move {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match tokio::time::timeout(PREFLIGHT_TIMEOUT.min(remaining), http.head(&url).send()).await
+            {
+                Ok(Ok(resp)) => {
+                    let ok_status = resp.status().is_success()
+                        || matches!(resp.status().as_u16(), 405 | 501);
+                    if resp.version() == reqwest::Version::HTTP_2 && ok_status {
+                        log.log(LogLevel::Info, format!("H2 lane ready host={host}"));
+                        return Some((host, base));
+                    }
+                    log.log(
+                        LogLevel::Debug,
+                        format!(
+                            "H2 preflight {host}: version={:?} status={}",
+                            resp.version(),
+                            resp.status()
+                        ),
+                    );
                 }
-                log.log(
-                    LogLevel::Debug,
-                    format!(
-                        "H2 preflight {host}: version={:?} status={}",
-                        resp.version(),
-                        resp.status()
-                    ),
-                );
+                Ok(Err(e)) => {
+                    log.log(LogLevel::Debug, format!("H2 preflight {host} failed: {e}"));
+                }
+                Err(_) => {
+                    log.log(LogLevel::Debug, format!("H2 preflight {host} timed out"));
+                }
             }
-            Ok(Err(e)) => {
-                log.log(LogLevel::Debug, format!("H2 preflight {host} failed: {e}"));
-            }
-            Err(_) => {
-                log.log(LogLevel::Debug, format!("H2 preflight {host} timed out"));
-            }
+            None
+        });
+    }
+    while let Some(result) = probes.next().await {
+        if let Some((host, base)) = result {
+            balancer.update_domain_for_dc(dc, &base);
+            return Some(host);
         }
     }
     None
 }
 
-/// Мост клиент ↔ CF H2: читает MTProto-пакеты, шлёт POST, ответы отдаёт клиенту.
+async fn deliver_h2_reply<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    result: Result<Vec<u8>, String>,
+    proto: Proto,
+    label: &str,
+    log: &Arc<dyn LogSink>,
+    clt_enc: &mut AesCtrStream,
+    stats: &Arc<ProxyStats>,
+) -> bool {
+    let reply = match result {
+        Ok(r) => r,
+        Err(e) => {
+            stats.inc_h2_errors();
+            log.log(LogLevel::Warn, format!("[{label}] H2 request failed: {e}"));
+            return false;
+        }
+    };
+    let framed = match encode_reply(&reply, proto) {
+        Ok(f) => f,
+        Err(e) => {
+            log.log(LogLevel::Warn, format!("[{label}] H2 encode reply: {e}"));
+            return false;
+        }
+    };
+    let to_client = clt_enc.update(&framed);
+    stats.add_bytes_down(reply.len() as u64);
+    if writer.write_all(&to_client).await.is_err() {
+        return false;
+    }
+    let _ = writer.flush().await;
+    true
+}
+
+/// Мост клиент ↔ CF H2: читает MTProto-пакеты, шлёт POST-запросы с ограниченным
+/// параллелизмом и отдаёт ответы клиенту строго в порядке запросов (потоковый
+/// AES-CTR чувствителен к порядку). Чтение и запись разнесены по задачам, чтобы
+/// ожидание ответа не блокировало отправку новых пакетов и наоборот.
 pub async fn relay_cf_h2(
-    mut client: Box<dyn crate::raw_ws::AsyncStream>,
+    client: Box<dyn crate::raw_ws::AsyncStream>,
     dc: i32,
     host: String,
     proto: Proto,
     label: String,
     log: Arc<dyn LogSink>,
-    mut ctx: CryptoCtx,
+    ctx: CryptoCtx,
     stats: Arc<ProxyStats>,
+    http: reqwest::Client,
 ) -> Result<(), String> {
-    let http = build_http_client()?;
     let url = format!("https://{host}/api");
     log.log(LogLevel::Info, format!("[{label}] DC{dc} -> CF H2 {host}"));
     stats.inc_connections_h2();
     stats.inc_connections_cfproxy();
 
-    loop {
-        let (body, _quick) = match read_packet(&mut client, &mut ctx, proto).await {
-            Ok(v) => v,
-            Err(e) => {
-                log.log(LogLevel::Debug, format!("[{label}] H2 native EOF: {e}"));
-                break;
-            }
-        };
-        stats.inc_h2_requests();
-        let reply = match post_packet(&http, &url, body).await {
-            Ok(r) => r,
-            Err(e) => {
-                stats.inc_h2_errors();
-                log.log(LogLevel::Warn, format!("[{label}] H2 request failed: {e}"));
-                break;
-            }
-        };
-        let framed = match encode_reply(&reply, proto) {
-            Ok(f) => f,
-            Err(e) => {
-                log.log(LogLevel::Warn, format!("[{label}] H2 encode reply: {e}"));
-                break;
-            }
-        };
-        let to_client = ctx.clt_enc.update(&framed);
-        stats.add_bytes_down(reply.len() as u64);
-        if client.write_all(&to_client).await.is_err() {
-            break;
-        }
-        let _ = client.flush().await;
-    }
+    let CryptoCtx {
+        mut clt_dec,
+        mut clt_enc,
+        ..
+    } = ctx;
+    let (mut reader, mut writer) = tokio::io::split(client);
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(MAX_IN_FLIGHT);
 
-    let _ = client.shutdown().await;
+    let reader_log = log.clone();
+    let reader_label = label.clone();
+    let reader_fut = async move {
+        loop {
+            match read_packet(&mut reader, &mut clt_dec, proto).await {
+                Ok((body, _quick)) => {
+                    if tx.send(body).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    reader_log.log(LogLevel::Debug, format!("[{reader_label}] H2 native EOF: {e}"));
+                    break;
+                }
+            }
+        }
+    };
+
+    let writer_fut = async move {
+        let mut in_flight: FuturesOrdered<_> = FuturesOrdered::new();
+        let mut eof = false;
+        loop {
+            if eof || in_flight.len() >= MAX_IN_FLIGHT {
+                let Some(res) = in_flight.next().await else {
+                    break;
+                };
+                if !deliver_h2_reply(&mut writer, res, proto, &label, &log, &mut clt_enc, &stats)
+                    .await
+                {
+                    break;
+                }
+                continue;
+            }
+            tokio::select! {
+                maybe_body = rx.recv() => match maybe_body {
+                    Some(body) => {
+                        stats.inc_h2_requests();
+                        let http = http.clone();
+                        let url = url.clone();
+                        in_flight.push_back(async move { post_packet(&http, &url, body).await });
+                    }
+                    None => { eof = true; }
+                },
+                res = in_flight.next(), if !in_flight.is_empty() => {
+                    let Some(res) = res else { break; };
+                    if !deliver_h2_reply(&mut writer, res, proto, &label, &log, &mut clt_enc, &stats)
+                        .await
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = writer.shutdown().await;
+    };
+
+    tokio::join!(reader_fut, writer_fut);
     Ok(())
 }
 

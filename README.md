@@ -10,7 +10,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](#)
-[![Version](https://img.shields.io/badge/version-0.1.4-orange)](https://github.com/mlotov/NODUS/releases)
+[![Version](https://img.shields.io/badge/version-0.1.5-orange)](https://github.com/mlotov/NODUS/releases)
 [![CI](https://github.com/mlotov/NODUS/actions/workflows/ci.yml/badge.svg)](https://github.com/mlotov/NODUS/actions/workflows/ci.yml)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)](https://tauri.app)
 [![Rust](https://img.shields.io/badge/Rust-stable-CE422B?logo=rust&logoColor=white)](https://www.rust-lang.org)

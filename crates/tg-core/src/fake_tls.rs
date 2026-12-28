@@ -426,6 +426,7 @@ fn build_sni_extension(domain: &str) -> Vec<u8> {
 /// Replay-кэш client_random: повтор отклоняется (как `_ReplayCache.first_seen`).
 pub struct ReplayCache {
     seen: std::collections::HashMap<[u8; 32], u64>,
+    order: std::collections::VecDeque<([u8; 32], u64)>,
     window: u64,
     size: usize,
 }
@@ -434,6 +435,7 @@ impl ReplayCache {
     pub fn new(window: u64, size: usize) -> Self {
         Self {
             seen: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
             window,
             size,
         }
@@ -441,16 +443,31 @@ impl ReplayCache {
 
     /// true — hello виден впервые (можно принимать), false — replay.
     pub fn first_seen(&mut self, random: [u8; 32], now: u64) -> bool {
-        self.seen.retain(|_, expiry| *expiry > now);
+        while let Some((key, expiry)) = self.order.front().copied() {
+            if expiry > now {
+                break;
+            }
+            self.order.pop_front();
+            if self.seen.get(&key) == Some(&expiry) {
+                self.seen.remove(&key);
+            }
+        }
         if self.seen.contains_key(&random) {
             return false;
         }
-        if self.seen.len() >= self.size {
-            if let Some(oldest) = self.seen.iter().min_by_key(|(_, e)| **e).map(|(k, _)| *k) {
-                self.seen.remove(&oldest);
+        while self.size > 0 && self.seen.len() >= self.size {
+            let Some((key, expiry)) = self.order.pop_front() else {
+                break;
+            };
+            if self.seen.get(&key) == Some(&expiry) {
+                self.seen.remove(&key);
             }
         }
-        self.seen.insert(random, now + self.window);
+        if self.size > 0 {
+            let expiry = now + self.window;
+            self.seen.insert(random, expiry);
+            self.order.push_back((random, expiry));
+        }
         true
     }
 
@@ -550,6 +567,29 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> FakeTlsStream<S> {
             return Ok(data);
         }
     }
+
+    fn drain_write_buf(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        while !self.write_buf.is_empty() {
+            match std::pin::Pin::new(&mut self.inner).poll_write(cx, &self.write_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "write zero",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.write_buf.drain(..n);
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
 }
 
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncRead
@@ -643,33 +683,25 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWr
                 "fake tls closed",
             )));
         }
-        let mut off = 0usize;
-        while off < data.len() {
-            let chunk = &data[off..(off + TLS_APPDATA_MAX).min(data.len())];
-            let mut rec = Vec::with_capacity(chunk.len() + 5);
-            rec.push(TLS_RECORD_APPDATA);
-            rec.extend_from_slice(&TLS_VERSION_12);
-            rec.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
-            rec.extend_from_slice(chunk);
-            self.write_buf.extend_from_slice(&rec);
-            off += chunk.len();
-        }
-        while !self.write_buf.is_empty() {
-            let pending = self.write_buf.clone();
-            match std::pin::Pin::new(&mut self.inner).poll_write(cx, &pending) {
+        // Сначала дописываем уже принятые данные: write_all повторит data,
+        // если вернуть Pending до её приёма в буфер.
+        if !self.write_buf.is_empty() {
+            match self.drain_write_buf(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(n)) => {
-                    if n == 0 {
-                        return Poll::Ready(Err(std::io::Error::new(
-                            std::io::ErrorKind::WriteZero,
-                            "write zero",
-                        )));
-                    }
-                    self.write_buf.drain(..n);
-                }
+                Poll::Ready(Ok(())) => {}
             }
         }
+        for chunk in data.chunks(TLS_APPDATA_MAX) {
+            self.write_buf.push(TLS_RECORD_APPDATA);
+            self.write_buf.extend_from_slice(&TLS_VERSION_12);
+            self.write_buf
+                .extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            self.write_buf.extend_from_slice(chunk);
+        }
+        // Данные приняты в буфер; если сокет сейчас не пишет, их доведут
+        // poll_flush/poll_shutdown/следующий poll_write.
+        let _ = self.drain_write_buf(cx);
         Poll::Ready(Ok(data.len()))
     }
 
@@ -677,6 +709,12 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWr
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        match self.drain_write_buf(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
         std::pin::Pin::new(&mut self.inner).poll_flush(cx)
     }
 
@@ -684,6 +722,12 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWr
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        match self.drain_write_buf(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
         self.closed = true;
         std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
@@ -918,6 +962,46 @@ mod tests {
         let s = String::from_utf8(r).unwrap();
         assert!(s.starts_with("HTTP/1.1 301"));
         assert!(s.contains("Location: https://example.com/"));
+    }
+
+    #[tokio::test]
+    async fn write_all_backpressure_does_not_duplicate_records() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (io, mut peer) = tokio::io::duplex(16);
+        let mut tls = FakeTlsStream::new(io);
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            loop {
+                let mut hdr = [0u8; 5];
+                if peer.read_exact(&mut hdr).await.is_err() {
+                    break;
+                }
+                assert_eq!(hdr[0], TLS_RECORD_APPDATA);
+                let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+                assert!(len <= TLS_APPDATA_MAX);
+                let mut body = vec![0u8; len];
+                peer.read_exact(&mut body).await.unwrap();
+                got.extend_from_slice(&body);
+            }
+            got
+        });
+
+        let expected = payload.clone();
+        let writer = tokio::spawn(async move {
+            tls.write_all(&payload).await.unwrap();
+            tls.flush().await.unwrap();
+            tls.shutdown().await.unwrap();
+        });
+
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            writer.await.unwrap();
+            reader.await.unwrap()
+        })
+        .await
+        .expect("write_all must not deadlock");
+        assert_eq!(got, expected);
     }
 }
 

@@ -127,6 +127,10 @@ pub struct ServerCtx {
     cf_ws: CfWsState,
     replay: StdMutex<ReplayCache>,
     appdata_profile: StdMutex<AppdataProfile>,
+    /// Общий HTTP/2-клиент для CF /api (соединения переиспользуются между запросами).
+    cf_h2_http: Option<reqwest::Client>,
+    /// Кэш выбранного H2-хоста на DC: host → (когда протухает).
+    cf_h2_hosts: StdMutex<HashMap<i32, (String, Instant)>>,
     /// TCP fallback: backoff по (ip, port) после неудач (30 c ×2 до 3600 c).
     tcp_failures: StdMutex<HashMap<(String, u16), (u32, Instant)>>,
     /// CF-воркеры: домены на cooldown (429 — до конца суток, 5xx/сеть — 60 c).
@@ -188,7 +192,10 @@ impl ServerCtx {
 }
 
 const CF_CONNECT_TIMEOUTS: [u64; 5] = [3, 3, 5, 5, 10];
+const CF_CONNECT_BUDGET: Duration = Duration::from_secs(15);
 const CF_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(30);
+const CF_H2_HOST_TTL: Duration = Duration::from_secs(300);
+const BRIDGE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn serve(config: ProxyConfig, log: Arc<dyn LogSink>) -> Result<ProxyHandle, String> {
     let secret = match hex::decode(&config.secret) {
@@ -215,6 +222,8 @@ pub async fn serve(config: ProxyConfig, log: Arc<dyn LogSink>) -> Result<ProxyHa
         cf_ws: CfWsState::new(),
         replay: StdMutex::new(ReplayCache::new(REPLAY_WINDOW, REPLAY_CACHE_SIZE)),
         appdata_profile: StdMutex::new(AppdataProfile::default()),
+        cf_h2_http: crate::cf_h2::build_http_client().ok(),
+        cf_h2_hosts: StdMutex::new(HashMap::new()),
         tcp_failures: StdMutex::new(HashMap::new()),
         worker_exhausted: StdMutex::new(HashMap::new()),
         last_bad_handshake: StdMutex::new(None),
@@ -271,13 +280,13 @@ pub async fn serve(config: ProxyConfig, log: Arc<dyn LogSink>) -> Result<ProxyHa
         tokio::spawn(async move {
             for (dc, ip) in ctx_w.config.dc_redirects.clone() {
                 for is_media in [false, true] {
-                    ctx_w.pool.refill(
+                    ctx_w.pool.schedule_refill(
                         crate::pool::PoolKey { dc, is_media, is_test_dc: false },
                         ip.clone(),
                         ctx_w.config.clone(),
                         ctx_w.stats.clone(),
                         ctx_w.log.clone(),
-                    ).await;
+                    );
                 }
             }
         });
@@ -310,6 +319,7 @@ async fn run_listener(
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut sweep = tokio::time::interval(Duration::from_secs(30));
+    let mut last_accept_log: Option<Instant> = None;
     loop {
         tokio::select! {
             _ = wait_stop(&mut stop_rx) => { break; }
@@ -330,7 +340,13 @@ async fn run_listener(
                         });
                     }
                     Err(e) => {
-                        ctx.log.log(LogLevel::Warn, format!("accept error: {e}"));
+                        // Ошибка accept (например, нехватка дескрипторов) не должна
+                        // крутить цикл на 100% CPU и заливать лог.
+                        if last_accept_log.map_or(true, |t| t.elapsed() >= Duration::from_secs(10)) {
+                            ctx.log.log(LogLevel::Warn, format!("accept error: {e}"));
+                            last_accept_log = Some(Instant::now());
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                 }
             }
@@ -585,20 +601,25 @@ async fn handle_client(stream: TcpStream, label: String, ctx: Arc<ServerCtx>) ->
     // Хост выбираем ДО того, как забирать клиентский поток: если H2 не поднялся,
     // клиент остаётся целым и уходит в CF WS / TCP fallback.
     if is_media && ctx.config.h2_enabled() && !is_test_dc {
-        if let Some(host) = crate::cf_h2::pick_host(dc, &ctx.balancer, &ctx.log).await {
+        if let Some((http, host)) = pick_h2_host(&ctx, dc).await {
             let res = crate::cf_h2::relay_cf_h2(
                 client,
                 dc,
-                host,
+                host.clone(),
                 hs.proto,
                 label.clone(),
                 ctx.log.clone(),
                 crypto,
                 ctx.stats.clone(),
+                http,
             )
             .await;
             if let Err(e) = res {
                 ctx.log.log(LogLevel::Warn, format!("[{label}] CF H2 failed: {e}"));
+                ctx.cf_h2_hosts
+                    .lock()
+                    .unwrap()
+                    .remove(&dc);
             }
             return Ok(());
         }
@@ -667,6 +688,22 @@ impl Drop for ActiveGuard {
     }
 }
 
+/// Выбрать H2-хост для DC с кэшем на 5 минут; preflight идёт только при промахе.
+async fn pick_h2_host(ctx: &Arc<ServerCtx>, dc: i32) -> Option<(reqwest::Client, String)> {
+    let http = ctx.cf_h2_http.clone()?;
+    if let Some((host, until)) = ctx.cf_h2_hosts.lock().unwrap().get(&dc).cloned() {
+        if Instant::now() < until {
+            return Some((http, host));
+        }
+    }
+    let host = crate::cf_h2::pick_host(dc, &http, &ctx.balancer, &ctx.log).await?;
+    ctx.cf_h2_hosts
+        .lock()
+        .unwrap()
+        .insert(dc, (host.clone(), Instant::now() + CF_H2_HOST_TTL));
+    Some((http, host))
+}
+
 /// CF Worker: `/apiws?dst=<IP>&dc=<dc>` на пользовательском воркер-домене.
 /// Домены на cooldown пропускаются (429 — до конца суток, 5xx/сеть — 60 c).
 async fn connect_cf_worker(
@@ -692,10 +729,22 @@ async fn connect_cf_worker(
     }
     let path = format!("/apiws?dst={fallback_dst}&dc={dc}");
     let secure = !ctx.config.disable_secure;
+    let deadline = tokio::time::Instant::now() + CF_CONNECT_BUDGET;
 
     for domain in domains {
-        match RawWebSocket::connect(&domain, &domain, Duration::from_secs(10), &path, None, secure)
-            .await
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match RawWebSocket::connect(
+            &domain,
+            &domain,
+            Duration::from_secs(10).min(remaining),
+            &path,
+            None,
+            secure,
+        )
+        .await
         {
             Ok(ws) => return Some((ws, domain)),
             Err(WsError::Handshake(h)) => {
@@ -730,8 +779,13 @@ async fn connect_cf_ws(ctx: &Arc<ServerCtx>, dc: i32, label: &str) -> Option<(Ra
     let domains = ctx.balancer.get_domains_for_dc(dc);
     let mut timeouts = 0usize;
     let tls_first = ctx.cf_ws.prefers_tls();
+    let deadline = tokio::time::Instant::now() + CF_CONNECT_BUDGET;
 
     for base in domains {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
         let host = format!("kws{dc}.{base}");
         let use_tls = secure && (tls_first != (timeouts % 2 == 1));
         let key = (host.clone(), use_tls);
@@ -744,7 +798,7 @@ async fn connect_cf_ws(ctx: &Arc<ServerCtx>, dc: i32, label: &str) -> Option<(Ra
                 guard.remove(&key);
             }
         }
-        let attempt_timeout = Duration::from_secs(CF_CONNECT_TIMEOUTS[timeouts.min(4)]);
+        let attempt_timeout = Duration::from_secs(CF_CONNECT_TIMEOUTS[timeouts.min(4)]).min(remaining);
         match RawWebSocket::connect(&host, &host, attempt_timeout, WS_PATH, None, use_tls).await {
             Ok(ws) => {
                 if use_tls {
@@ -803,7 +857,7 @@ async fn bridge_ws(
                     Ok(0) | Err(_) => {
                         let tail = splitter.flush();
                         if !tail.is_empty() {
-                            let _ = ws.send_batch(&tail).await;
+                            let _ = tokio::time::timeout(BRIDGE_WRITE_TIMEOUT, ws.send_batch(&tail)).await;
                         }
                         break;
                     }
@@ -813,8 +867,16 @@ async fn bridge_ws(
                         let ws_bytes = ctx_crypto.tg_enc.update(&plain);
                         let parts = splitter.split(&ws_bytes, &plain);
                         if parts.is_empty() { continue; }
-                        let res = if parts.len() > 1 { ws.send_batch(&parts).await } else { ws.send(&parts[0]).await };
-                        if res.is_err() { break; }
+                        let send = async {
+                            if parts.len() > 1 {
+                                ws.send_batch(&parts).await
+                            } else {
+                                ws.send(&parts[0]).await
+                            }
+                        };
+                        if !matches!(tokio::time::timeout(BRIDGE_WRITE_TIMEOUT, send).await, Ok(Ok(()))) {
+                            break;
+                        }
                     }
                 }
             }
@@ -824,8 +886,13 @@ async fn bridge_ws(
                         ctx.stats.add_bytes_down(data.len() as u64);
                         let plain = ctx_crypto.tg_dec.update(&data);
                         let to_clt = ctx_crypto.clt_enc.update(&plain);
-                        if client.write_all(&to_clt).await.is_err() { break; }
-                        let _ = client.flush().await;
+                        let write = async {
+                            client.write_all(&to_clt).await?;
+                            client.flush().await
+                        };
+                        if !matches!(tokio::time::timeout(BRIDGE_WRITE_TIMEOUT, write).await, Ok(Ok(()))) {
+                            break;
+                        }
                     }
                     None => break,
                 }
@@ -843,10 +910,21 @@ async fn bridge_ws(
 /// Мост client ↔ TCP (fallback) с перешифрованием.
 async fn bridge_tcp(
     remote: TcpStream,
+    client: Box<dyn AsyncStream>,
+    ctx_crypto: CryptoCtx,
+    label: &str,
+    ctx: &Arc<ServerCtx>,
+) -> Result<(), String> {
+    bridge_tcp_with_timeout(remote, client, ctx_crypto, label, ctx, BRIDGE_WRITE_TIMEOUT).await
+}
+
+async fn bridge_tcp_with_timeout(
+    remote: TcpStream,
     mut client: Box<dyn AsyncStream>,
     mut ctx_crypto: CryptoCtx,
     label: &str,
     ctx: &Arc<ServerCtx>,
+    write_timeout: Duration,
 ) -> Result<(), String> {
     let (mut rr, mut rw) = remote.into_split();
     let mut cbuf = vec![0u8; 65536];
@@ -860,7 +938,13 @@ async fn bridge_tcp(
                         ctx.stats.add_bytes_up(n as u64);
                         let plain = ctx_crypto.clt_dec.update(&cbuf[..n]);
                         let out = ctx_crypto.tg_enc.update(&plain);
-                        if rw.write_all(&out).await.is_err() { break; }
+                        let write = async {
+                            rw.write_all(&out).await?;
+                            rw.flush().await
+                        };
+                        if !matches!(tokio::time::timeout(write_timeout, write).await, Ok(Ok(()))) {
+                            break;
+                        }
                     }
                 }
             }
@@ -871,8 +955,13 @@ async fn bridge_tcp(
                         ctx.stats.add_bytes_down(n as u64);
                         let plain = ctx_crypto.tg_dec.update(&rbuf[..n]);
                         let out = ctx_crypto.clt_enc.update(&plain);
-                        if client.write_all(&out).await.is_err() { break; }
-                        let _ = client.flush().await;
+                        let write = async {
+                            client.write_all(&out).await?;
+                            client.flush().await
+                        };
+                        if !matches!(tokio::time::timeout(write_timeout, write).await, Ok(Ok(()))) {
+                            break;
+                        }
                     }
                 }
             }
@@ -902,5 +991,55 @@ mod tests {
         handle.stopped.store(true, Ordering::Relaxed);
         assert!(handle.is_stopped());
         assert!(handle.tg_link().starts_with("tg://proxy?"));
+    }
+
+    #[tokio::test]
+    async fn bridge_tcp_exits_when_peer_stops_reading() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let remote = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _peer = accept.await.unwrap(); // не читает из сокета
+
+        let (mut client_io, client_stream) = tokio::io::duplex(64 * 1024);
+        let ctx = Arc::new(ServerCtx {
+            config: ProxyConfig::default(),
+            secret: vec![0u8; 16],
+            log: Arc::new(NullLogSink),
+            stats: Arc::new(ProxyStats::new()),
+            pool: Arc::new(WsPool::new()),
+            balancer: Arc::new(Balancer::new()),
+            cf_ws: CfWsState::new(),
+            replay: StdMutex::new(ReplayCache::new(REPLAY_WINDOW, REPLAY_CACHE_SIZE)),
+            appdata_profile: StdMutex::new(AppdataProfile::default()),
+            cf_h2_http: None,
+            cf_h2_hosts: StdMutex::new(HashMap::new()),
+            tcp_failures: StdMutex::new(HashMap::new()),
+            worker_exhausted: StdMutex::new(HashMap::new()),
+            last_bad_handshake: StdMutex::new(None),
+        });
+        let crypto = build_crypto_ctx(&[0u8; 48], &[0u8; 16], &[0u8; 64]);
+        let bridge = tokio::spawn(async move {
+            bridge_tcp_with_timeout(
+                remote,
+                Box::new(client_stream),
+                crypto,
+                "test",
+                &ctx,
+                Duration::from_millis(100),
+            )
+            .await
+        });
+        let writer = tokio::spawn(async move {
+            let _ = client_io.write_all(&vec![0u8; 8 * 1024 * 1024]).await;
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        writer.abort();
+
+        let res = tokio::time::timeout(Duration::from_secs(2), bridge)
+            .await
+            .expect("bridge must not deadlock when remote stops reading");
+        assert!(res.is_ok());
     }
 }
