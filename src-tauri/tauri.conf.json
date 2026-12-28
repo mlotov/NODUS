@@ -35,7 +35,6 @@
     "trayIcon": null
   },
   "bundle": {
-    "createUpdaterArtifacts": true,
     "active": true,
     "targets": ["nsis"],
     "icon": [

@@ -133,7 +133,7 @@ Live smoke-тесты отправляют реальный MTProto `req_pq_mult
 
 ## ⚠️ Известные ограничения
 
-- Апдейтер приложения проверяет подпись (pubkey в `tauri.conf.json`); для работы нужен `latest.json` в опубликованном релизе (см. workflow `release.yml`).
+- Апдейтер приложения проверяет подпись (pubkey в `tauri.conf.json`); для работы нужен подписанный `latest.json` в опубликованном релизе. Без секрета `TAURI_SIGNING_PRIVATE_KEY` workflow собирает установщик без `latest.json` (релиз публикуется как pre-release).
 - Подписанный канал обновления zapret требует сборки с `NODUS_ZAPRET_PUBKEY` и опубликованного `zapret-manifest.json`. По умолчанию используется канал `upstream-direct`, который доверяет digest-у релиза GitHub.
 - Прокси слушает только loopback (`127.0.0.1` / `::1`), внешние адреса запрещены.
 - Установка службы Zapret требует UAC (повышенный helper); проверена логика, но не сам запрос UAC.
