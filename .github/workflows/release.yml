@@ -27,6 +27,6 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "NODUS ${{ github.ref_name }}"
-          releaseBody: "Установщик NSIS. Апдейтер читает latest.json из этого релиза."
+          releaseBody: "Установщик NSIS (сборка без ключа подписи, без latest.json)."
           releaseDraft: true
-          prerelease: false
+          prerelease: true
