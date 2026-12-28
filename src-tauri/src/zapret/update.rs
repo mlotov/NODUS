@@ -123,6 +123,11 @@ pub async fn stage_download(
     let extracted = staging.join("extracted");
     extractor::extract_zip(&zip_path, &extracted)?;
 
+    // Апстрим-архив не содержит *-user.txt, но шаблоны стратегий на них
+    // ссылаются. Создаём заглушки до валидации (существующие правки
+    // перенесутся из старой версии в install_staged).
+    store::ensure_user_lists(&extracted)?;
+
     progress(Progress {
         stage: "strategies".into(),
         percent: 0,
@@ -284,4 +289,48 @@ pub fn rollback_pointers() -> Result<Option<Pointer>, String> {
     }
     store::write_pointer(&root, "current.json", &prev)?;
     Ok(Some(prev))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_accepts_upstream_layout_without_user_lists() {
+        let dir = std::env::temp_dir().join(format!("nodus-upd-val-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for f in [
+            "bin/winws2.exe",
+            "bin/WinDivert64.sys",
+            "bin/WinDivert.dll",
+            "bin/cygwin1.dll",
+            "lua/blobs.lua",
+            "lists/list-general.txt",
+            "lists/ipset-all.txt",
+        ] {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "x").unwrap();
+        }
+        let template = "--lua-init=@\"..\\lua\\blobs.lua\" --hostlist=\"..\\lists\\list-general.txt\" --hostlist=\"..\\lists\\list-general-user.txt\" --ipset=\"..\\lists\\ipset-all.txt\"";
+        let strategies = strategies_gen::StrategiesFile {
+            strategies: vec![
+                strategies_gen::Strategy {
+                    id: "general".into(),
+                    file: "general.bat".into(),
+                    args_template: template.into(),
+                },
+                strategies_gen::Strategy {
+                    id: "general (ALT)".into(),
+                    file: "general (ALT).bat".into(),
+                    args_template: template.into(),
+                },
+            ],
+        };
+        // без user-списка валидация падает — как в ошибке обновления
+        assert!(validate_extracted(&dir, &strategies).is_err());
+        store::ensure_user_lists(&dir).unwrap();
+        assert!(validate_extracted(&dir, &strategies).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -142,6 +142,31 @@ pub const USER_LIST_FILES: [&str; 3] = [
     "ipset-exclude-user.txt",
 ];
 
+/// Содержимое-заглушка для отсутствующих пользовательских списков
+/// (как `:load_user_lists` в апстриме).
+pub const USER_LIST_DEFAULTS: [(&str, &str); 3] = [
+    ("ipset-exclude-user.txt", "203.0.113.113/32\n"),
+    (
+        "list-general-user.txt",
+        "# Never leave this file empty\ndomain.example.abc\n",
+    ),
+    ("list-exclude-user.txt", "domain.example.abc\n"),
+];
+
+/// Создать отсутствующие пользовательские списки-заглушки в каталоге версии.
+/// В апстрим-архиве этих файлов нет, но шаблоны стратегий на них ссылаются.
+pub fn ensure_user_lists(version_dir: &Path) -> Result<(), String> {
+    let lists = version_dir.join("lists");
+    std::fs::create_dir_all(&lists).map_err(|e| e.to_string())?;
+    for (name, content) in USER_LIST_DEFAULTS {
+        let p = lists.join(name);
+        if !p.exists() {
+            std::fs::write(&p, content).map_err(|e| format!("{name}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Перенести пользовательские списки в новую версию.
 ///
 /// Источник истины — активная (старая) версия: в ней лежат последние правки.
@@ -454,6 +479,21 @@ mod tests {
     fn put(p: &Path, text: &str) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn ensure_user_lists_creates_missing_only() {
+        let root = tmp_root("ensure-user-lists");
+        put(&root.join("lists/list-general-user.txt"), "mine.example\n");
+        ensure_user_lists(&root).unwrap();
+        for (name, _) in USER_LIST_DEFAULTS {
+            assert!(root.join("lists").join(name).exists(), "{name}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("lists/list-general-user.txt")).unwrap(),
+            "mine.example\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
