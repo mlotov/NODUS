@@ -10,7 +10,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](#)
-[![Version](https://img.shields.io/badge/version-0.1.5-orange)](https://github.com/mlotov/NODUS/releases)
+[![Version](https://img.shields.io/badge/version-0.1.6-orange)](https://github.com/mlotov/NODUS/releases)
 [![CI](https://github.com/mlotov/NODUS/actions/workflows/ci.yml/badge.svg)](https://github.com/mlotov/NODUS/actions/workflows/ci.yml)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)](https://tauri.app)
 [![Rust](https://img.shields.io/badge/Rust-stable-CE422B?logo=rust&logoColor=white)](https://www.rust-lang.org)
@@ -133,7 +133,7 @@ Live smoke-тесты отправляют реальный MTProto `req_pq_mult
 
 ## ⚠️ Известные ограничения
 
-- Апдейтер приложения проверяет подпись (pubkey в `tauri.conf.json`); для работы нужен подписанный `latest.json` в опубликованном релизе. Без секрета `TAURI_SIGNING_PRIVATE_KEY` workflow собирает установщик без `latest.json` (релиз публикуется как pre-release).
+- Встроенный апдейтер приложения читает `/releases/latest` GitHub, скачивает NSIS-установщик и сверяет SHA-256 с digest ассета GitHub; установка запускается после подтверждения, ключ подписи Tauri не нужен.
 - Подписанный канал обновления zapret требует сборки с `NODUS_ZAPRET_PUBKEY` и опубликованного `zapret-manifest.json`. По умолчанию используется канал `upstream-direct`, который доверяет digest-у релиза GitHub.
 - Прокси слушает только loopback (`127.0.0.1` / `::1`), внешние адреса запрещены.
 - Установка службы Zapret требует UAC (повышенный helper); проверена логика, но не сам запрос UAC.

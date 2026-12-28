@@ -32,6 +32,7 @@ use tauri::{
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
 
+pub mod app_update;
 pub mod zapret;
 
 const SERVICE_NAME: &str = "NodusZapret";
@@ -1687,6 +1688,19 @@ fn restart_app(app: AppHandle) {
 }
 
 #[tauri::command]
+async fn app_update_check() -> Result<Option<app_update::AppUpdateInfo>, String> {
+    app_update::check().await
+}
+
+#[tauri::command]
+async fn app_update_install(app: AppHandle) -> Result<(), String> {
+    app_update::install().await?;
+    QUITTING.store(true, Ordering::Relaxed);
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
 fn open_tg_link(state: State<'_, AppState>) -> Result<(), String> {
     let link = {
         let cfg = state.config.lock().unwrap();
@@ -1845,7 +1859,6 @@ pub fn run() {
     state.push_log("[app] NODUS запущен".into());
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             get_dashboard,
@@ -1874,7 +1887,9 @@ pub fn run() {
             export_logs,
             open_tg_link,
             open_zapret_dir,
-            restart_app
+            restart_app,
+            app_update_check,
+            app_update_install
         ])
         .setup(|app| {
             #[cfg(windows)]

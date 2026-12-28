@@ -1,6 +1,5 @@
 import "./styles.css";
 import { api, type Dashboard, type DiagItem, type StrategyInfo } from "./api";
-import { check } from "@tauri-apps/plugin-updater";
 
 const app = document.querySelector<HTMLDivElement>("#app");
 if (!app) throw new Error("#app not found");
@@ -614,26 +613,23 @@ el("#logs-export").addEventListener("click", async () => {
 
 async function checkAppUpdate(manual: boolean) {
   try {
-    const upd = await check();
+    const upd = await api.appUpdateCheck();
     if (!upd) {
       if (manual) setStatus("Приложение актуально");
       return;
     }
-    const ok = confirm(`Доступно обновление ${upd.version}\n\n${upd.body ?? ""}\n\nУстановить сейчас?`);
+    const notes = upd.notes.trim();
+    const ok = confirm(`Доступно обновление ${upd.version}\n\n${notes ? `${notes}\n\n` : ""}Установить сейчас?`);
     if (!ok) {
       setStatus(`Доступно обновление ${upd.version}`);
       return;
     }
-    setStatus(`Скачивание ${upd.version}…`);
-    await upd.downloadAndInstall((e) => {
-      if (e.event === "Started") setStatus(`Скачивание ${upd.version}…`);
-      else if (e.event === "Progress") setStatus(`Установка ${upd.version}…`);
-      else if (e.event === "Finished") setStatus(`Установка завершена, перезапуск…`);
-    });
-    setStatus("Перезапуск приложения…");
-    await api.restartApp();
+    setStatus(`Скачивание и установка ${upd.version}…`);
+    await api.appUpdateInstall();
+    setStatus(`Установка ${upd.version} запущена, перезапуск…`);
   } catch (e) {
-    setStatus(`Обновление: ${String(e)}`);
+    if (manual) setStatus(`Обновление: ${String(e)}`);
+    else console.error(e);
   }
 }
 

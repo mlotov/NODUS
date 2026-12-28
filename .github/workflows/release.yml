@@ -18,8 +18,8 @@ jobs:
           node-version: 20
       - name: Install deps
         run: npm ci
-      # Неподписанная сборка NSIS-установщика и черновика GitHub Release
-      # (без latest.json: для подписи апдейтера нужен TAURI_SIGNING_PRIVATE_KEY).
+      # Сборка NSIS-установщика и публикация обычного (не pre-release) GitHub Release:
+      # встроенный апдейтер читает /releases/latest и digest ассета от GitHub.
       - name: Build and publish release
         uses: tauri-apps/tauri-action@v0
         env:
@@ -27,6 +27,6 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "NODUS ${{ github.ref_name }}"
-          releaseBody: "Установщик NSIS (сборка без ключа подписи, без latest.json)."
-          releaseDraft: true
-          prerelease: true
+          releaseBody: "Установщик NSIS. Встроенное автообновление: приложение проверяет этот релиз через GitHub API и ставит новую версию после подтверждения."
+          releaseDraft: false
+          prerelease: false

@@ -109,6 +109,11 @@ export interface HostsCheck {
   system_hosts_path: string;
 }
 
+export interface AppUpdateInfo {
+  version: string;
+  notes: string;
+}
+
 export const api = {
   getDashboard: () => invoke<Dashboard>("get_dashboard"),
   tgGetLink: () => invoke<string>("tg_get_link"),
@@ -141,4 +146,6 @@ export const api = {
   openTgLink: () => invoke<void>("open_tg_link"),
   openZapretDir: () => invoke<string>("open_zapret_dir"),
   restartApp: () => invoke<void>("restart_app"),
+  appUpdateCheck: () => invoke<AppUpdateInfo | null>("app_update_check"),
+  appUpdateInstall: () => invoke<void>("app_update_install"),
 };
